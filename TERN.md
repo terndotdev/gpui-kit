@@ -1,9 +1,10 @@
 # tern's GPUI Kit
 
-This branch, `tern/v0.11.0-upstream-tooltip`, is GPUI Kit v0.11.0 with one
-upstream commit backported, for [tern](https://github.com/terndotdev/tern).
-tern takes every crate of this workspace from it through `[patch.crates-io]`
-in its `Cargo.toml`, so there is one copy of each.
+This branch, `tern/v0.11.0-title-bar-regions`, is GPUI Kit v0.11.0 with one
+upstream commit backported and one change of tern's own, for
+[tern](https://github.com/terndotdev/tern). tern takes every crate of this
+workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
+one copy of each.
 
 ## What it carries
 
@@ -13,15 +14,24 @@ in its `Cargo.toml`, so there is one copy of each.
   `TooltipDefaults::with_move_transition(false)`, which tern installs so that
   a tooltip that takes over from another one shows in its own place and size
   at once.
+- `TitleBar::leading` and `TitleBar::trailing`, which are not upstream. Each
+  sets a region at one end of the title bar, as wide as the column the
+  application shows below it, and the region holds the room the title bar
+  keeps on that edge: the traffic lights on macOS, the window controls on
+  Linux and Windows. tern gives them its sidebar's and right panel's widths,
+  so the top bar lines up with them without tern knowing how wide the window
+  controls are. A title bar without regions draws as v0.11.0 does.
 
-Nothing else differs from v0.11.0. The commit is on upstream main, after the
-v0.12.0 release, and upstream main needs a newer Rust than tern builds with.
+Nothing else differs from v0.11.0. The tooltip commit is on upstream main,
+after the v0.12.0 release, and upstream main needs a newer Rust than tern
+builds with.
 
 ## When it goes away
 
-When tern moves to a GPUI Kit release that contains d99c5b2, it drops this
-fork for GPUI Kit, keeps the `with_move_transition(false)` call, and this
-branch is no longer needed.
+When tern moves to a GPUI Kit release that contains d99c5b2 and title bar
+regions, it drops this fork for GPUI Kit. Until upstream has regions, a newer
+release needs them carried over onto it.
 
-The older branch `tern/v0.11.0` carries tern's earlier patch for the same
-behavior. Older tern commits still point at it, so it stays as it is.
+The older branches stay as they are, since older tern commits point at them:
+`tern/v0.11.0-upstream-tooltip` carries only the tooltip commit, and
+`tern/v0.11.0` carries tern's earlier patch for the same tooltip behavior.
