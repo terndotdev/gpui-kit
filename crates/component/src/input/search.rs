@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use gpui::{
     App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled, Subscription,
-    WeakEntity, Window, actions, div, prelude::FluentBuilder as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled,
+    Subscription, WeakEntity, Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use crate::{
@@ -72,6 +72,10 @@ pub(super) struct SearchPanel<M: crate::input::overlay::OverlayMode> {
     search_input: Entity<InputState>,
     replace_input: Entity<InputState>,
     session: gpui_base::input::SearchSession,
+    /// The query the panel last wrote to the editor's session. The search input
+    /// can hold more than this: text an input method is still composing shows
+    /// in it, and is not part of the query until it is committed.
+    written_query: SharedString,
     input_width: Pixels,
 
     _subscriptions: Vec<Subscription>,
@@ -86,9 +90,9 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
         self.session = session.clone();
     }
 
-    /// The query the panel's search input currently holds.
-    pub(super) fn query(&self, cx: &App) -> gpui::SharedString {
-        self.search_input.read(cx).value()
+    /// The query the panel last wrote to the editor's session.
+    pub(super) fn written_query(&self) -> &SharedString {
+        &self.written_query
     }
 
     /// The panel's search input, so a test can assert what re-invoking search
@@ -131,6 +135,7 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
                 search_input,
                 replace_input,
                 session: gpui_base::input::SearchSession::default(),
+                written_query: SharedString::default(),
                 input_width: Pixels::ZERO,
                 _subscriptions,
             }
@@ -175,6 +180,7 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
         cx: &mut Context<Self>,
     ) {
         let query = self.search_input.read(cx).value();
+        self.written_query = query.clone();
         let editor = self.editor.clone();
         let _ = editor.update(cx, |state, cx| {
             state.set_search_query(query.clone(), self.session.case_insensitive, cx);

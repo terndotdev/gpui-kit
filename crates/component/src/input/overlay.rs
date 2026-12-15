@@ -359,13 +359,17 @@ impl<M: OverlayMode> InputOverlayHost<M> {
             // the viewport there in the same write the panel just made, and treating
             // that as a new session selects the field, so the next character
             // replaces the one just typed.
+            //
+            // The query is compared with what the panel wrote, not with what its
+            // field holds. A key of an input method can commit one syllable and
+            // start the next, which the field shows before it is in the query.
             let was = &self.search_signature;
             let query_echo = search_open
                 && was.open
                 && (was.replace_mode == search_signature.replace_mode
                     || panel_replace_mode == search_signature.replace_mode)
                 && was.activation_revision == search_signature.activation_revision
-                && self.search.read(cx).query(cx) == search_session.query;
+                && self.search.read(cx).written_query() == search_session.query.as_str();
             self.search_signature = search_signature;
             if !query_echo {
                 self.search.update(cx, |panel, cx| {
@@ -746,17 +750,15 @@ mod tests {
 
     /// Typing a query must keep every character, including the first.
     ///
-    /// Opening search anchors nothing when the query did not change. The first
-    /// character anchors the matcher to the viewport, and that anchor change
-    /// used to look like a new search session: the next frame selected the
-    /// field, so the following character replaced the one just typed.
-    ///
-    /// Each character is its own update, with a frame after the query write,
-    /// the same split as a real keystroke. One update that types the whole
-    /// word hides the bug, because the anchor is set and cleared again before
-    /// the overlay looks.
-    #[gpui::test]
-    fn typing_a_search_query_keeps_the_first_character(cx: &mut gpui::TestAppContext) {
+    /// An editor in a window with its search open and the search field focused:
+    /// the editor, the search field and the window's context.
+    fn open_search_in_window(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<crate::input::EditorState>,
+        Entity<crate::input::InputState>,
+        gpui::VisualTestContext,
+    ) {
         use crate::input::Editor;
         use gpui::{Bounds, WindowBounds, WindowOptions, px, size};
 
@@ -822,6 +824,21 @@ mod tests {
         cx.update(|window, cx| {
             search_input.update(cx, |input, cx| input.focus(window, cx));
         });
+        (state, search_input, cx)
+    }
+
+    /// Opening search anchors nothing when the query did not change. The first
+    /// character anchors the matcher to the viewport, and that anchor change
+    /// used to look like a new search session: the next frame selected the
+    /// field, so the following character replaced the one just typed.
+    ///
+    /// Each character is its own update, with a frame after the query write,
+    /// the same split as a real keystroke. One update that types the whole
+    /// word hides the bug, because the anchor is set and cleared again before
+    /// the overlay looks.
+    #[gpui::test]
+    fn typing_a_search_query_keeps_the_first_character(cx: &mut gpui::TestAppContext) {
+        let (state, search_input, mut cx) = open_search_in_window(cx);
 
         let mut expected = String::new();
         for ch in ['h', 'o', 's', 't'] {
@@ -909,5 +926,79 @@ mod tests {
         assert_eq!(run(None, Box::new(ReplaceNext)), "foo bar foo");
         assert_eq!(run(Some(true), Box::new(ReplaceNext)), "baz bar foo");
         assert_eq!(run(Some(true), Box::new(ReplaceAll)), "baz bar baz");
+    }
+
+    /// One key of a Korean input method commits a syllable and marks the start
+    /// of the next. Only the commit reaches the session as the query, so by the
+    /// next frame the field holds more than the query. That difference used to
+    /// look like a query set from outside: the frame put the query back without
+    /// the marked text and selected it, so each syllable replaced the last.
+    #[gpui::test]
+    fn composing_a_search_query_keeps_every_syllable(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let (state, search_input, mut cx) = open_search_in_window(cx);
+
+        // What each key commits, what it marks, and what the field then holds.
+        for (commit, marked, expected) in [
+            (None, "ㅎ", "ㅎ"),
+            (None, "하", "하"),
+            (None, "한", "한"),
+            (Some("한"), "ㄱ", "한ㄱ"),
+            (None, "구", "한구"),
+            (None, "국", "한국"),
+            (Some("국"), "ㅇ", "한국ㅇ"),
+            (None, "어", "한국어"),
+        ] {
+            // The input method makes both calls before the next frame, each an
+            // update of its own, so the commit's change is out before the mark.
+            // Tests draw after every update, so the mark is deferred instead:
+            // it runs after the change and still ahead of the frame.
+            cx.update(|window, cx| {
+                if let Some(text) = commit {
+                    search_input.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, text, window, cx)
+                    });
+                }
+                let search_input = search_input.clone();
+                window.defer(cx, move |window, cx| {
+                    search_input.update(cx, |input, cx| {
+                        input.replace_and_mark_text_in_range(None, marked, Some(1..1), window, cx)
+                    });
+                });
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            cx.update(|window, cx| {
+                search_input.update(cx, |input, cx| {
+                    let end = expected.encode_utf16().count();
+                    assert_eq!(input.value(), expected);
+                    assert_eq!(input.marked_text_range(window, cx), Some(end - 1..end));
+                    assert_eq!(input.selected_range(), expected.len()..expected.len());
+                });
+            });
+        }
+
+        cx.update(|window, cx| {
+            search_input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "어", window, cx)
+            });
+        });
+        state.read_with(&cx, |state, _| {
+            assert_eq!(state.search_session().query, "한국어");
+        });
+
+        // A query set from outside still shows in the field, selected.
+        cx.update(|_, cx| {
+            state.update(cx, |state, cx| state.set_search_query("host", true, cx));
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        search_input.read_with(&cx, |input, _| {
+            assert_eq!(input.value(), "host");
+            assert_eq!(input.selected_range(), 0..4);
+        });
     }
 }
