@@ -759,6 +759,20 @@ mod tests {
         Entity<crate::input::InputState>,
         gpui::VisualTestContext,
     ) {
+        open_search_in_window_of(cx, gpui::px(800.), false)
+    }
+
+    /// [`open_search_in_window`] in a window `width` wide, with the replace
+    /// field open when `replace_mode` is set.
+    fn open_search_in_window_of(
+        cx: &mut gpui::TestAppContext,
+        width: gpui::Pixels,
+        replace_mode: bool,
+    ) -> (
+        Entity<crate::input::EditorState>,
+        Entity<crate::input::InputState>,
+        gpui::VisualTestContext,
+    ) {
         use crate::input::Editor;
         use gpui::{Bounds, WindowBounds, WindowOptions, px, size};
 
@@ -782,7 +796,7 @@ mod tests {
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds {
                             origin: Default::default(),
-                            size: size(px(800.), px(480.)),
+                            size: size(width, px(480.)),
                         })),
                         ..Default::default()
                     },
@@ -805,7 +819,7 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         cx.update(|_window, cx| {
-            state.update(cx, |state, cx| state.open_search(false, cx));
+            state.update(cx, |state, cx| state.open_search(replace_mode, cx));
         });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -825,6 +839,33 @@ mod tests {
             search_input.update(cx, |input, cx| input.focus(window, cx));
         });
         (state, search_input, cx)
+    }
+
+    /// The search panel of a narrow editor puts its buttons on a line under
+    /// the search field rather than squeeze the field until what is typed in
+    /// it no longer shows (terndotdev/tern#903). 200 is the narrowest a file
+    /// shows beside its tree in tern's tool panel.
+    #[gpui::test]
+    fn a_narrow_search_panel_keeps_its_field_wide(cx: &mut gpui::TestAppContext) {
+        let (state, _, mut cx) = open_search_in_window_of(cx, gpui::px(200.), true);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let width = cx.update(|_, cx| {
+            let panel = cx
+                .global::<InputOverlayRegistry<crate::input::EditorMode>>()
+                .hosts
+                .get(&state.entity_id())
+                .expect("open search registers an overlay host")
+                .1
+                .search
+                .clone();
+            panel.read(cx).input_width()
+        });
+        assert!(
+            width >= super::super::search::FIELD_MIN_WIDTH,
+            "the search field is {width:?} wide in a 200 wide editor"
+        );
     }
 
     /// Opening search anchors nothing when the query did not change. The first

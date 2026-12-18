@@ -5,7 +5,7 @@ use std::ops::Range;
 use gpui::{
     App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled,
-    Subscription, WeakEntity, Window, actions, div, prelude::FluentBuilder as _,
+    Subscription, WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, rems,
 };
 
 use crate::{
@@ -32,6 +32,13 @@ actions!(
         ReplaceAll,
     ]
 );
+
+/// The narrowest the search field gets beside the panel's buttons. When the
+/// panel is narrower than the field and the buttons together, the buttons
+/// wrap onto a line of their own and the field takes the whole first line, so
+/// what is typed in it stays in view.
+pub(super) const FIELD_MIN_WIDTH: Pixels = px(120.);
+
 
 #[cfg(test)]
 use gpui_base::input::SearchMatcher;
@@ -93,6 +100,12 @@ impl<M: crate::input::overlay::OverlayMode> SearchPanel<M> {
     /// The query the panel last wrote to the editor's session.
     pub(super) fn written_query(&self) -> &SharedString {
         &self.written_query
+    }
+
+    /// How wide the search field was last laid out.
+    #[cfg(test)]
+    pub(super) fn input_width(&self) -> Pixels {
+        self.input_width
     }
 
     /// The panel's search input, so a test can assert what re-invoking search
@@ -369,11 +382,15 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
             .child(
                 h_flex()
                     .w_full()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
                     .child(
                         div()
                             .flex()
                             .flex_1()
+                            .flex_basis(FIELD_MIN_WIDTH)
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 Input::new(&self.search_input)
@@ -404,87 +421,118 @@ impl<M: crate::input::overlay::OverlayMode> Render for SearchPanel<M> {
                                 }
                             }),
                     )
-                    .when(allow_replace, |this| {
-                        this.child(
-                            Button::new("replace-mode")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Replace)
-                                .selected(self.session.replace_mode)
-                                .toggled(self.session.replace_mode)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_replace_mode(window, cx);
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new("prev")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::ChevronLeft)
-                            .disabled(!has_matches)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.prev(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("next")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::ChevronRight)
-                            .disabled(!has_matches)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.next(window, cx);
-                            })),
-                    )
-                    .child(
-                        Label::new(self.session.matcher.label())
-                            .when(!has_matches, |this| {
-                                this.text_color(cx.theme().muted_foreground)
+                        // The buttons stay together, at the end of the line
+                        // they wrap onto.
+                        h_flex()
+                            .ml_auto()
+                            .gap_2()
+                            .when(allow_replace, |this| {
+                                this.child(
+                                    Button::new("replace-mode")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Replace)
+                                        .selected(self.session.replace_mode)
+                                        .toggled(self.session.replace_mode)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_replace_mode(window, cx);
+                                        })),
+                                )
                             })
-                            .text_left()
-                            .min_w_16(),
-                    )
-                    .child(div().w_7())
-                    .child(
-                        Button::new("close")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_action_escape(&Escape, window, cx);
-                            })),
+                            .child(
+                                Button::new("prev")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ChevronLeft)
+                                    .disabled(!has_matches)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.prev(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("next")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ChevronRight)
+                                    .disabled(!has_matches)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.next(window, cx);
+                                    })),
+                            )
+                            .child(
+                                // As wide as `min_w_16` while there is room,
+                                // down to its text on a line too narrow for
+                                // the buttons.
+                                Label::new(self.session.matcher.label())
+                                    .when(!has_matches, |this| {
+                                        this.text_color(cx.theme().muted_foreground)
+                                    })
+                                    .text_left()
+                                    .flex_basis(rems(4.)),
+                            )
+                            .child(div().w_7())
+                            .child(
+                                Button::new("close")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.on_action_escape(&Escape, window, cx);
+                                    })),
+                            ),
                     ),
             )
             .when(self.session.replace_mode && allow_replace, |this| {
                 this.child(
                     h_flex()
                         .w_full()
-                        .gap_2()
+                        .flex_wrap()
+                        .gap_x_2()
+                        .gap_y_1()
                         .child(
-                            Input::new(&self.replace_input)
-                                .focus_bordered(false)
-                                .small()
-                                .w(self.input_width)
-                                .shadow_none(),
+                            // As wide as the search field above it, or
+                            // narrower to keep the buttons beside it. Like
+                            // that field, it gives the buttons a line of
+                            // their own before it gets narrower than
+                            // `FIELD_MIN_WIDTH`.
+                            div()
+                                .flex_1()
+                                .flex_basis(FIELD_MIN_WIDTH)
+                                .min_w_0()
+                                .when(self.input_width > Pixels::ZERO, |this| {
+                                    this.max_w(self.input_width)
+                                })
+                                .child(
+                                    Input::new(&self.replace_input)
+                                        .focus_bordered(false)
+                                        .small()
+                                        .w_full()
+                                        .shadow_none(),
+                                ),
                         )
                         .child(
-                            Button::new("replace-one")
-                                .small()
-                                .label(t!("Input.Replace"))
-                                .disabled(!has_matches)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.replace_next(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("replace-all")
-                                .small()
-                                .label(t!("Input.Replace All"))
-                                .disabled(!has_matches)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.replace_all(window, cx);
-                                })),
+                            h_flex()
+                                .ml_auto()
+                                .gap_2()
+                                .child(
+                                    Button::new("replace-one")
+                                        .small()
+                                        .label(t!("Input.Replace"))
+                                        .disabled(!has_matches)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.replace_next(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("replace-all")
+                                        .small()
+                                        .label(t!("Input.Replace All"))
+                                        .disabled(!has_matches)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.replace_all(window, cx);
+                                        })),
+                                ),
                         ),
                 )
             })
