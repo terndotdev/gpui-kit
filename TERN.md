@@ -1,7 +1,7 @@
 # tern's GPUI Kit
 
-This branch, `tern/v0.11.0-find-composition`, is GPUI Kit v0.11.0 with one
-upstream commit backported and two changes of tern's own, for
+This branch, `tern/v0.11.0-find-width`, is GPUI Kit v0.11.0 with one
+upstream commit backported and three changes of tern's own, for
 [tern](https://github.com/terndotdev/tern). tern takes every crate of this
 workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
 one copy of each.
@@ -26,6 +26,12 @@ one copy of each.
   the committed text back, selected, with the next syllable lost
   (terndotdev/tern#819). The panel compares the session's query with the one it
   wrote, not with its field, which also shows the text still being composed.
+- A layout for the editor's search panel in a narrow editor, which is not
+  upstream: the search field keeps at least 120 pixels, and the buttons beside
+  it wrap onto a line of their own when they do not fit, instead of squeezing
+  the field until none of what is typed shows (terndotdev/tern#903). The
+  replace field and its buttons wrap the same way. A panel wide enough for
+  everything on one line looks as it does in v0.11.0.
 
 Nothing else differs from v0.11.0. The tooltip commit is on upstream main,
 after the v0.12.0 release, and upstream main needs a newer Rust than tern
@@ -34,10 +40,11 @@ builds with.
 ## When it goes away
 
 When tern moves to a GPUI Kit release that contains d99c5b2, title bar regions
-and the search panel fix, it drops this fork for GPUI Kit. Until upstream has
-the last two, a newer release needs them carried over onto it.
+and the two search panel changes, it drops this fork for GPUI Kit. Until
+upstream has the last three, a newer release needs them carried over onto it.
 
 The older branches stay as they are, since older tern commits point at them:
-`tern/v0.11.0-title-bar-regions` lacks the search panel fix,
+`tern/v0.11.0-find-composition` lacks the search panel layout,
+`tern/v0.11.0-title-bar-regions` lacks both search panel changes,
 `tern/v0.11.0-upstream-tooltip` carries only the tooltip commit, and
 `tern/v0.11.0` carries tern's earlier patch for the same tooltip behavior.
