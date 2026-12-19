@@ -1,7 +1,7 @@
 # tern's GPUI Kit
 
-This branch, `tern/v0.11.0-shift-link`, is GPUI Kit v0.11.0 with one
-upstream commit backported and four changes of tern's own, for
+This branch, `tern/v0.11.0-shift-hover`, is GPUI Kit v0.11.0 with one
+upstream commit backported and five changes of tern's own, for
 [tern](https://github.com/terndotdev/tern). tern takes every crate of this
 workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
 one copy of each.
@@ -37,6 +37,9 @@ one copy of each.
   the selection from the last click, which kept the link from opening
   (terndotdev/tern#1141). tern opens a web link the other way from its
   setting on shift-click. A shift-click on text still extends the selection.
+- The window controls use the same rounded, neutral highlight around each
+  icon on hover and press. The full button remains clickable
+  (terndotdev/tern#1169).
 
 Nothing else differs from v0.11.0. The tooltip commit is on upstream main,
 after the v0.12.0 release, and upstream main needs a newer Rust than tern
@@ -45,11 +48,13 @@ builds with.
 ## When it goes away
 
 When tern moves to a GPUI Kit release that contains d99c5b2, title bar regions,
-the two search panel changes and the shift-click on a link, it drops this fork
-for GPUI Kit. Until upstream has the last four, a newer release needs them
+the two search panel changes, shift-click on a link and compact window
+control highlights, it drops this fork
+for GPUI Kit. Until upstream has the last five, a newer release needs them
 carried over onto it.
 
 The older branches stay as they are, since older tern commits point at them:
+`tern/v0.11.0-shift-link` lacks compact window control highlights,
 `tern/v0.11.0-find-width` lacks the shift-click on a link,
 `tern/v0.11.0-find-composition` lacks the search panel layout,
 `tern/v0.11.0-title-bar-regions` lacks both search panel changes,

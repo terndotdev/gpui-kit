@@ -315,46 +315,14 @@ impl ControlIcon {
             Self::Close { .. } => WindowControlArea::Close,
         }
     }
-
-    fn is_close(&self) -> bool {
-        matches!(self, Self::Close { .. })
-    }
-
-    #[inline]
-    fn hover_fg(&self, cx: &App) -> Hsla {
-        if self.is_close() {
-            cx.theme().danger_foreground
-        } else {
-            cx.theme().secondary_foreground
-        }
-    }
-
-    #[inline]
-    fn hover_bg(&self, cx: &App) -> Hsla {
-        if self.is_close() {
-            cx.theme().danger
-        } else {
-            cx.theme().secondary_hover
-        }
-    }
-
-    #[inline]
-    fn active_bg(&self, cx: &mut App) -> Hsla {
-        if self.is_close() {
-            cx.theme().danger_active
-        } else {
-            cx.theme().secondary_active
-        }
-    }
 }
 
 impl RenderOnce for ControlIcon {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let is_linux = cfg!(target_os = "linux");
         let is_windows = cfg!(target_os = "windows");
-        let hover_fg = self.hover_fg(cx);
-        let hover_bg = self.hover_bg(cx);
-        let active_bg = self.active_bg(cx);
+        let group = self.id();
+        let theme = cx.theme();
         let icon = self.clone();
         let on_close_window = match &self {
             ControlIcon::Close { on_close_window } => on_close_window.clone(),
@@ -362,7 +330,8 @@ impl RenderOnce for ControlIcon {
         };
 
         div()
-            .id(self.id())
+            .id(group)
+            .group(group)
             .test_support()
             .flex()
             .w(TITLE_BAR_HEIGHT)
@@ -371,9 +340,7 @@ impl RenderOnce for ControlIcon {
             .justify_center()
             .content_center()
             .items_center()
-            .text_color(cx.theme().foreground)
-            .hover(|style| style.bg(hover_bg).text_color(hover_fg))
-            .active(|style| style.bg(active_bg).text_color(hover_fg))
+            .text_color(theme.foreground)
             .when(is_windows, |this| {
                 this.window_control_area(self.window_control_area())
             })
@@ -397,7 +364,27 @@ impl RenderOnce for ControlIcon {
                     }
                 })
             })
-            .child(Icon::new(self.icon()).small())
+            // Keep the entire control interactive, including the space around the highlight.
+            .child(
+                div()
+                    .id("highlight")
+                    .size_7()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.radius)
+                    .group_hover(group, |style| {
+                        style
+                            .bg(theme.secondary_hover)
+                            .text_color(theme.secondary_foreground)
+                    })
+                    .group_active(group, |style| {
+                        style
+                            .bg(theme.secondary_active)
+                            .text_color(theme.secondary_foreground)
+                    })
+                    .child(Icon::new(self.icon()).small()),
+            )
     }
 }
 
