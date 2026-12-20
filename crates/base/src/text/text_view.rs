@@ -5009,6 +5009,98 @@ mod tests {
         }
     }
 
+    mod shift_click_on_a_link {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        const MARKDOWN: &str = "[link](https://example.com/) and more text here";
+        const TEXT: &str = "link and more text here";
+
+        struct Root {
+            text_view: Entity<TextViewState>,
+            clicks: Arc<Mutex<Vec<(SharedString, bool)>>>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                div().w(px(400.)).child(crate::TextSelectionLayer).child(
+                    TextView::new(&self.text_view)
+                        .selectable(true)
+                        .on_link_click(move |url, event, _, _| {
+                            let shift = event.modifiers().shift;
+                            clicks.lock().unwrap().push((url.clone(), shift));
+                        }),
+                )
+            }
+        }
+
+        fn click(
+            state: &Entity<TextViewState>,
+            index: usize,
+            shift: bool,
+            cx: &mut VisualTestContext,
+        ) {
+            let position = state.read_with(cx, |state, _| {
+                state.selection_adapter.text_position(TEXT, index)
+            });
+            let modifiers = Modifiers {
+                shift,
+                ..Default::default()
+            };
+            cx.simulate_event(MouseDownEvent {
+                position,
+                modifiers,
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                position,
+                modifiers,
+                button: MouseButton::Left,
+                click_count: 1,
+            });
+            cx.run_until_parked();
+        }
+
+        fn selected(state: &Entity<TextViewState>, cx: &mut VisualTestContext) -> String {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            state.read_with(cx, |state, _| state.selected_text().trim().to_string())
+        }
+
+        /// A shift-click on a link opens it, and the link's handler hears the
+        /// shift key, instead of extending the selection from the last
+        /// click, which would keep the link from opening. A shift-click on
+        /// text still extends the selection.
+        #[gpui::test]
+        fn opens_the_link_without_extending_the_selection(cx: &mut TestAppContext) {
+            cx.update(crate::init);
+            let clicks = Arc::new(Mutex::new(Vec::new()));
+            let heard = clicks.clone();
+            let (root, cx) = cx.add_window_view(move |_, cx| Root {
+                text_view: cx.new(|cx| TextViewState::markdown(MARKDOWN, cx)),
+                clicks: heard,
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let state = root.read_with(cx, |root, _| root.text_view.clone());
+
+            click(&state, 15, false, cx);
+            click(&state, 1, true, cx);
+            assert_eq!(
+                *clicks.lock().unwrap(),
+                vec![(SharedString::from("https://example.com/"), true)]
+            );
+            assert_eq!(selected(&state, cx), "");
+
+            click(&state, 9, false, cx);
+            click(&state, 18, true, cx);
+            assert_eq!(selected(&state, cx), "more text");
+            assert_eq!(clicks.lock().unwrap().len(), 1);
+        }
+    }
+
     mod copy_before_paint {
         use super::*;
         use crate::{TextSelection, text::SelectionFormat};

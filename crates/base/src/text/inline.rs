@@ -1416,11 +1416,24 @@ impl Element for Inline {
                 let paragraph_rows = self
                     .paragraph_rows
                     .or_else(|| line_bounds.map(ParagraphRows::single));
+                let links = self.links.clone();
                 move |event: &MouseDownEvent, phase, window, cx| {
                     if !phase.bubble()
                         || !hitbox.is_hovered(window)
                         || event.button != MouseButton::Left
                     {
+                        return;
+                    }
+
+                    // A shift-click on a link belongs to the link, which the
+                    // release reports with its modifiers. It must not also
+                    // extend the selection: a selection keeps the release
+                    // from opening the link.
+                    if event.click_count == 1
+                        && event.modifiers.shift
+                        && Self::link_for_position(&text_layout, &links, event.position).is_some()
+                    {
+                        GlobalState::suppress_text_selection(cx);
                         return;
                     }
 
