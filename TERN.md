@@ -78,3 +78,12 @@ The older branches stay as they are, since older tern commits point at them:
 `tern/v0.11.0-title-bar-regions` lacks both search panel changes,
 `tern/v0.11.0-upstream-tooltip` carries only the tooltip commit, and
 `tern/v0.11.0` carries tern's earlier patch for the same tooltip behavior.
+
+## Candidate checks
+
+On Linux x86_64, tern built with Rust 1.99 using the locked dependency graph.
+Each of the five patched crates resolved once. The update kept both notify
+versions and fff-search unchanged. In an isolated X11 session at 2× scale,
+the light and dark window controls kept compact highlights in restored and
+maximized windows. Edge clicks minimized, maximized, restored and closed the
+window. These checks do not cover native macOS behavior, IME input or CI.

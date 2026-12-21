@@ -39,7 +39,6 @@ actions!(
 /// what is typed in it stays in view.
 pub(super) const FIELD_MIN_WIDTH: Pixels = px(120.);
 
-
 #[cfg(test)]
 use gpui_base::input::SearchMatcher;
 
