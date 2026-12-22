@@ -1,8 +1,8 @@
 # tern's GPUI Kit
 
-This branch, `tern/v0.11.0-sync-2a6a1ba3`, starts from upstream
+This branch, `tern/v0.11.0-tooltip-hide`, starts from upstream
 `2a6a1ba3cbf6eb2308552fd6808b709c33335801` with one
-upstream commit backported and five changes of tern's own, for
+upstream commit backported and six changes of tern's own, for
 [tern](https://github.com/terndotdev/tern). tern takes every crate of this
 workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
 one copy of each.
@@ -41,6 +41,19 @@ one copy of each.
 - The window controls use the same rounded, neutral highlight around each
   icon on hover and press. The full button remains clickable
   (terndotdev/tern#1169).
+- Tooltips that go when the pointer does, which is not upstream
+  (terndotdev/tern#1242):
+  - `TooltipDefaults::with_hide_on_leave(true)`, which tern installs, hides a
+    tooltip at the next frame after the pointer leaves its trigger. The grace
+    period then only spares the next trigger the show delay.
+  - No tooltip shows while the pointer is outside the window, GPUI's native
+    ones included. GPUI keeps the pointer's last position, so a redraw used to
+    find the trigger still hovered and bring its tooltip back for good. On
+    Windows GPUI sends no `MouseExitEvent`, so the window losing its hovered
+    state counts as well.
+  - A trigger that is laid out but invisible, such as a row's button that shows
+    only while the row is hovered, counts as removed, so its tooltip goes when
+    a scroll or a key press hides the row under a still pointer.
 
 ## Updating the fork
 
@@ -54,24 +67,27 @@ fff-search behavior changes separately.
 Replay each change above separately. Drop one only after testing equivalent
 upstream behavior. On tern's pinned Rust, update all five overrides together
 and check the locked graph for duplicate crates. Run scripts/verify and CI.
-On Linux and macOS check tooltip movement, dragging, both sidebar widths,
+On Linux and macOS check tooltip movement, tooltips hiding as the pointer
+leaves a trigger and the window, dragging, both sidebar widths,
 window controls, Shift-click and Find and Replace wrapping at 120 px.
 Check Korean composition with the macOS 2-Set input method and confirm an
 external query replaces the field. Keep upstream ReplaceNext and ReplaceAll
 tests alongside the composition tests. Record results before promotion.
 
 To roll back, restore both tern manifests from before the pin change
-(kit `689c23ee5acc77390744f42eed8cfcaf2cfa6dca`).
+(kit `4da98dc93f7e2d6131140843198048c2553602a3`, and
+`689c23ee5acc77390744f42eed8cfcaf2cfa6dca` before the move to this base).
 
 ## When it goes away
 
 When tern moves to a GPUI Kit release that contains d99c5b2, title bar regions,
-the two search panel changes, shift-click on a link and compact window
-control highlights, it drops this fork
-for GPUI Kit. Until upstream has the last five, a newer release needs them
+the two search panel changes, shift-click on a link, compact window control
+highlights and tooltips that go when the pointer does, it drops this fork
+for GPUI Kit. Until upstream has the last six, a newer release needs them
 carried over onto it.
 
 The older branches stay as they are, since older tern commits point at them:
+`tern/v0.11.0-sync-2a6a1ba3` lacks the tooltips that go when the pointer does,
 `tern/v0.11.0-shift-link` lacks compact window control highlights,
 `tern/v0.11.0-find-width` lacks the shift-click on a link,
 `tern/v0.11.0-find-composition` lacks the search panel layout,
@@ -80,6 +96,8 @@ The older branches stay as they are, since older tern commits point at them:
 `tern/v0.11.0` carries tern's earlier patch for the same tooltip behavior.
 
 ## Candidate checks
+
+These are the checks of the move to this base, at `4da98dc`.
 
 On Linux x86_64, tern built with Rust 1.99 using the locked dependency graph.
 Each of the five patched crates resolved once. The update kept both notify
