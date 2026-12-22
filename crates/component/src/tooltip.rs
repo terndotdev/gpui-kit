@@ -8,8 +8,8 @@ use std::{
 use gpui::{
     Action, AnyElement, AnyView, App, AppContext, AvailableSpace, Bounds, Context, ElementId,
     GlobalElementId, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder, px,
-    size,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div,
+    prelude::FluentBuilder, px, size,
 };
 pub use gpui_base::TooltipDefaults;
 use gpui_base::{
@@ -343,24 +343,9 @@ pub(crate) trait ManagedTooltipExt:
         let build_tooltip = Rc::new(build_tooltip);
         let trigger = Rc::new(RefCell::new(TooltipTrigger::default()));
         let trigger_writer = trigger.clone();
-
-        self.on_prepaint(move |bounds, window, _| {
-            let id = window.with_global_id("managed-tooltip-trigger".into(), |id, _| id.clone());
-            // GPUI retains keyed element state for cached subtrees too, and
-            // drops it after a frame that no longer contains the trigger.
-            let lifetime = window.with_element_state(&id, |state: Option<TooltipLifetime>, _| {
-                let state = state.unwrap_or_default();
-                (Rc::downgrade(&state.0), state)
-            });
-            *trigger_writer.borrow_mut() = TooltipTrigger {
-                id: Some(id),
-                lifetime,
-                bounds,
-            };
-        })
-        .on_hover({
+        let show = Rc::new({
             let trigger = trigger.clone();
-            move |hovered, window, cx| {
+            move |window: &mut Window, cx: &mut App| {
                 let trigger = trigger.borrow();
                 let Some(id) = trigger.id.as_ref() else {
                     return;
@@ -369,37 +354,91 @@ pub(crate) trait ManagedTooltipExt:
                 // A press keeps the tooltip dismissed until the pointer leaves
                 // the trigger. This also drops the hover-enter that a click
                 // removing the trigger dispatches to the stale frame.
-                if *hovered && WindowState::is_tooltip_trigger_pressed(bounds, window, cx) {
+                if WindowState::is_tooltip_trigger_pressed(bounds, window, cx) {
                     return;
                 }
-                if let Some(overlay) = WindowState::tooltip_overlay_for_trigger(
-                    id,
-                    trigger.lifetime.clone(),
-                    *hovered,
-                    window,
-                    cx,
-                ) {
-                    if *hovered {
-                        overlay.update(cx, |o: &mut BaseTooltipOverlay, cx| {
-                            let build = build_tooltip.clone();
-                            let request = BaseTooltipRequest::new(bounds, move |window, cx| {
-                                build(window, cx)
-                            });
-                            let request = match preferred_placement {
-                                Some(placement) => request.with_placement(placement),
-                                None => request,
-                            };
-                            let request = match show_delay {
-                                Some(delay) => request.with_show_delay(delay),
-                                None => request,
-                            };
-                            o.request_show(request, window, cx);
+                let lifetime = trigger.lifetime.clone();
+                let Some(overlay) =
+                    WindowState::tooltip_overlay_for_trigger(id, lifetime, true, window, cx)
+                else {
+                    return;
+                };
+                let build = build_tooltip.clone();
+                let request = BaseTooltipRequest::new(bounds, move |window, cx| build(window, cx));
+                let request = match preferred_placement {
+                    Some(placement) => request.with_placement(placement),
+                    None => request,
+                };
+                let request = match show_delay {
+                    Some(delay) => request.with_show_delay(delay),
+                    None => request,
+                };
+                overlay.update(cx, |o: &mut BaseTooltipOverlay, cx| {
+                    o.request_show(request, window, cx);
+                });
+            }
+        });
+
+        self.child(
+            // Recorded in paint, since a trigger that is laid out but invisible
+            // hears nothing of the pointer: its tooltip goes as a removed
+            // trigger's does.
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let id =
+                        window.with_global_id("managed-tooltip-trigger".into(), |id, _| id.clone());
+                    // GPUI retains keyed element state for cached subtrees too, and
+                    // drops it after a frame that no longer contains the trigger.
+                    let lifetime =
+                        window.with_element_state(&id, |state: Option<TooltipLifetime>, _| {
+                            let state = state.unwrap_or_default();
+                            (Rc::downgrade(&state.0), state)
                         });
-                    } else {
-                        overlay.update(cx, |o: &mut BaseTooltipOverlay, cx| {
-                            o.request_hide(window, cx);
-                        });
-                    }
+                    *trigger_writer.borrow_mut() = TooltipTrigger {
+                        id: Some(id),
+                        lifetime,
+                        bounds,
+                    };
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        // GPUI reports a hover once. A trigger whose tooltip went while it was
+        // invisible, or while the pointer was outside the window, is still
+        // hovered to GPUI when the pointer comes back to it.
+        .on_mouse_move({
+            let show = show.clone();
+            move |event, window, cx| {
+                if event.pressed_button.is_none()
+                    && !cx.has_active_drag()
+                    && !WindowState::has_tooltip_trigger(window, cx)
+                {
+                    show(window, cx);
+                }
+            }
+        })
+        .on_hover({
+            let trigger = trigger.clone();
+            move |hovered, window, cx| {
+                if *hovered {
+                    show(window, cx);
+                    return;
+                }
+                let trigger = trigger.borrow();
+                let Some(id) = trigger.id.as_ref() else {
+                    return;
+                };
+                let lifetime = trigger.lifetime.clone();
+                if let Some(overlay) =
+                    WindowState::tooltip_overlay_for_trigger(id, lifetime, false, window, cx)
+                {
+                    overlay.update(cx, |o: &mut BaseTooltipOverlay, cx| {
+                        o.request_hide(window, cx);
+                    });
                 }
             }
         })
@@ -613,8 +652,7 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn a_managed_tooltip_hides_the_native_tooltip_around_it(cx: &mut TestAppContext) {
+    fn open_nested_in_native(cx: &mut TestAppContext) -> VisualTestContext {
         cx.update(|cx| {
             crate::init(cx);
             cx.set_reduce_motion(true);
@@ -628,6 +666,12 @@ mod tests {
         });
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         draw(&mut cx);
+        cx
+    }
+
+    #[gpui::test]
+    fn a_managed_tooltip_hides_the_native_tooltip_around_it(cx: &mut TestAppContext) {
+        let mut cx = open_nested_in_native(cx);
 
         let outside_the_trigger = point(px(200.), px(50.));
         let on_the_trigger = point(px(50.), px(25.));
@@ -798,6 +842,173 @@ mod tests {
             builds.get() > before,
             "the trigger shown again has its tooltip"
         );
+    }
+
+    /// The pointer leaves the window without a last move, as a fast one does.
+    fn leave_window(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>) {
+        cx.simulate_event(gpui::MouseExitEvent {
+            position: from,
+            ..Default::default()
+        });
+    }
+
+    /// Redraws the window as anything else in it would, time and again.
+    fn keep_redrawing(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            wait(cx);
+        }
+    }
+
+    #[gpui::test]
+    fn leaving_the_window_from_a_trigger_hides_its_tooltip_for_good(cx: &mut TestAppContext) {
+        let (mut cx, _) = open_adjacent_triggers(cx);
+        let on_the_trigger = point(px(50.), px(25.));
+        cx.simulate_mouse_move(on_the_trigger, None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_shown(&mut cx, 0);
+
+        leave_window(&mut cx, on_the_trigger);
+        assert_tooltip_painted(&mut cx, 0, false);
+        keep_redrawing(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, false);
+
+        // Coming back to the trigger waits for the show delay again.
+        cx.simulate_mouse_move(on_the_trigger, None, Default::default());
+        assert_tooltip_painted(&mut cx, 0, false);
+        wait(&mut cx);
+        assert_tooltip_shown(&mut cx, 0);
+    }
+
+    /// Windows tells GPUI that the window lost the pointer, with no exit event.
+    #[gpui::test]
+    fn a_window_that_loses_the_pointer_without_an_exit_hides_its_tooltip(cx: &mut TestAppContext) {
+        let (mut cx, _) = open_adjacent_triggers(cx);
+        let on_the_trigger = point(px(50.), px(25.));
+        cx.simulate_mouse_move(on_the_trigger, None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_shown(&mut cx, 0);
+
+        // The test window is hovered nowhere, or on macOS while it is active.
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            super::WindowState::try_update(window, cx, |state, _, _| {
+                state.tooltip_window_hovered = true;
+            });
+        });
+        keep_redrawing(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, false);
+
+        cx.simulate_mouse_move(on_the_trigger, None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_shown(&mut cx, 0);
+    }
+
+    #[gpui::test]
+    fn tooltips_that_hide_on_leave_still_switch_without_the_show_delay(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            super::TooltipDefaults::new()
+                .with_hide_on_leave(true)
+                .install(cx)
+        });
+        let (mut cx, _) = open_adjacent_triggers(cx);
+        cx.simulate_mouse_move(point(px(50.), px(25.)), None, Default::default());
+        wait(&mut cx);
+        for index in [1, 0] {
+            let at = point(px(50. + index as f32 * 100.), px(25.));
+            cx.simulate_mouse_move(at, None, Default::default());
+            assert_tooltip_shown(&mut cx, index);
+        }
+
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Default::default());
+        assert_tooltip_painted(&mut cx, 0, false);
+        assert_tooltip_painted(&mut cx, 1, false);
+    }
+
+    #[gpui::test]
+    fn leaving_the_window_hides_a_native_tooltip(cx: &mut TestAppContext) {
+        let mut cx = open_nested_in_native(cx);
+        let outside_the_managed = point(px(200.), px(50.));
+        cx.simulate_mouse_move(outside_the_managed, None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_shown(&mut cx, 0);
+
+        leave_window(&mut cx, outside_the_managed);
+        assert_tooltip_painted(&mut cx, 0, false);
+        keep_redrawing(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, false);
+    }
+
+    /// A trigger in a row that shows it only while the row is pointed at.
+    struct RevealedOnHover {
+        top: gpui::Pixels,
+    }
+
+    impl Render for RevealedOnHover {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .group("row")
+                    .absolute()
+                    .left(px(10.))
+                    .top(self.top)
+                    .w(px(300.))
+                    .h(px(30.))
+                    .child(
+                        div()
+                            .id("actions")
+                            .size_full()
+                            .invisible()
+                            .group_hover("row", |style| style.visible())
+                            .child(div().id("trigger").w(px(100.)).h(px(30.)).managed_tooltip(
+                                |_, cx| {
+                                    cx.new(|_| {
+                                        super::Tooltip::new("tip").bg(gpui::rgb(TOOLTIP_COLORS[0]))
+                                    })
+                                    .into()
+                                },
+                            )),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_trigger_scrolled_away_and_no_longer_drawn_hides_its_tooltip(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let view = cx.new(|_| RevealedOnHover { top: px(10.) });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Root::new(view.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        draw(&mut cx);
+        cx.simulate_mouse_move(point(px(50.), px(25.)), None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, true);
+
+        let scroll_to = |cx: &mut VisualTestContext, top| {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.top = top;
+                    cx.notify();
+                })
+            });
+            wait(cx);
+        };
+        scroll_to(&mut cx, px(100.));
+        assert_tooltip_painted(&mut cx, 0, false);
+
+        // Scrolled back under the pointer, it shows again on the next move.
+        scroll_to(&mut cx, px(10.));
+        cx.simulate_mouse_move(point(px(51.), px(25.)), None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, true);
     }
 
     struct Buttons {

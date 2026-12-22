@@ -58,6 +58,7 @@ impl RenderOnce for Tooltip {
 pub struct TooltipDefaults {
     show_delay: Duration,
     grace_period: Duration,
+    hide_on_leave: bool,
     move_transition: bool,
 }
 
@@ -65,11 +66,12 @@ impl Global for TooltipDefaults {}
 
 impl TooltipDefaults {
     /// Creates the Base defaults: a 500 ms show delay, a 300 ms grace period
-    /// and the move transition on.
+    /// that the tooltip stays for, and the move transition on.
     pub fn new() -> Self {
         Self {
             show_delay: Duration::from_millis(500),
             grace_period: Duration::from_millis(300),
+            hide_on_leave: false,
             move_transition: true,
         }
     }
@@ -89,6 +91,16 @@ impl TooltipDefaults {
         self
     }
 
+    /// Sets whether a tooltip hides as soon as the pointer leaves its trigger,
+    /// instead of staying for the grace period.
+    ///
+    /// Entering another trigger within the grace period still switches to its
+    /// tooltip without waiting for the show delay.
+    pub fn with_hide_on_leave(mut self, enabled: bool) -> Self {
+        self.hide_on_leave = enabled;
+        self
+    }
+
     /// Sets whether a tooltip that takes over from another one moves and
     /// resizes from it, or shows in its own place at once.
     ///
@@ -103,9 +115,16 @@ impl TooltipDefaults {
         self.show_delay
     }
 
-    /// How long a tooltip stays after the pointer leaves its trigger.
+    /// How long after the pointer leaves a trigger another one switches to its
+    /// tooltip without the show delay. The tooltip stays that long too, unless
+    /// it [hides on leave](Self::hide_on_leave).
     pub fn grace_period(&self) -> Duration {
         self.grace_period
+    }
+
+    /// Whether a tooltip hides as soon as the pointer leaves its trigger.
+    pub fn hide_on_leave(&self) -> bool {
+        self.hide_on_leave
     }
 
     /// Whether a tooltip that takes over from another one moves from it.
@@ -197,6 +216,7 @@ pub enum TooltipTransition {
 /// open hover tooltips. This does not control GPUI's native `.tooltip()` API.
 pub struct TooltipOverlay {
     enabled: bool,
+    blocked: bool,
     content: Option<TooltipRequest>,
     previous_bounds: Option<Bounds<Pixels>>,
     epoch: usize,
@@ -208,7 +228,7 @@ pub struct TooltipOverlay {
     renderer: TooltipRenderer,
     /// An empty GPUI tooltip that holds the window's one tooltip place while
     /// this overlay shows one, so a native `.tooltip()` around the trigger
-    /// does not show as well.
+    /// does not show as well, and while the overlay is blocked.
     native_placeholder: Option<AnyView>,
 }
 
@@ -216,6 +236,7 @@ impl TooltipOverlay {
     pub fn new() -> Self {
         Self {
             enabled: !crate::is_mobile(),
+            blocked: false,
             content: None,
             previous_bounds: None,
             epoch: 0,
@@ -250,7 +271,7 @@ impl TooltipOverlay {
     ) {
         // Gate both delayed display and the immediate grace-period switch.
         // Keep this in Base so every managed component shares the policy.
-        if !self.enabled {
+        if !self.enabled || self.blocked {
             return;
         }
         self.hide_task = None;
@@ -259,10 +280,13 @@ impl TooltipOverlay {
             .unwrap_or_else(|| TooltipDefaults::global(cx).show_delay);
         let was_visible = self.content.is_some();
         if was_visible || self.had_recent_tooltip || show_delay.is_zero() {
-            self.previous_bounds = self.content.as_ref().map(|content| content.trigger_bounds);
+            // A tooltip that hid on leave left its bounds for this switch.
+            if let Some(content) = &self.content {
+                self.previous_bounds = Some(content.trigger_bounds);
+            }
             self.content = Some(content);
             self.show_task = None;
-            self.is_switching = was_visible;
+            self.is_switching = self.previous_bounds.is_some();
             self.animation_epoch += 1;
             cx.notify();
             return;
@@ -289,16 +313,21 @@ impl TooltipOverlay {
             return;
         }
         let epoch = self.next_epoch();
-        let grace_period = TooltipDefaults::global(cx).grace_period;
+        let defaults = TooltipDefaults::global(cx);
         self.had_recent_tooltip = true;
+        if defaults.hide_on_leave {
+            self.previous_bounds = self.content.take().map(|content| content.trigger_bounds);
+            cx.notify();
+        }
         self.hide_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(grace_period).await;
+            cx.background_executor().timer(defaults.grace_period).await;
             let _ = this.update_in(cx, |this, _, cx| {
                 if this.epoch == epoch {
-                    this.content = None;
                     this.previous_bounds = None;
                     this.had_recent_tooltip = false;
-                    cx.notify();
+                    if this.content.take().is_some() {
+                        cx.notify();
+                    }
                 }
             });
         }));
@@ -320,6 +349,42 @@ impl TooltipOverlay {
             cx.notify();
         }
     }
+
+    /// While `blocked`, hides the tooltip and shows no other, not even GPUI's
+    /// native ones.
+    ///
+    /// This is for a pointer outside the window. GPUI keeps the last position
+    /// it had inside, so every redraw reports the trigger there as hovered.
+    pub fn set_blocked(&mut self, blocked: bool, cx: &mut Context<Self>) {
+        if self.blocked == blocked {
+            return;
+        }
+        self.blocked = blocked;
+        if blocked {
+            self.hide(cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes the window's one tooltip place, so no native tooltip shows. GPUI
+    /// draws only the last tooltip requested in a frame, and this layer is
+    /// prepainted after the content and its popups.
+    fn hold_native_place(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let placeholder = self
+            .native_placeholder
+            .get_or_insert_with(|| cx.new(|_| EmptyView).into())
+            .clone();
+        canvas(
+            move |_, window, _| {
+                window.set_tooltip(AnyTooltip {
+                    view: placeholder,
+                    mouse_position: window.mouse_position(),
+                    check_visible_and_update: Rc::new(|_, _, _| true),
+                });
+            },
+            |_, _, _, _| {},
+        )
+    }
 }
 
 impl Default for TooltipOverlay {
@@ -330,8 +395,14 @@ impl Default for TooltipOverlay {
 
 impl Render for TooltipOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(content) = self.content.as_ref() else {
-            return div().into_any_element();
+        let Some(content) = self.content.clone() else {
+            return if self.blocked {
+                deferred(self.hold_native_place(cx))
+                    .with_priority(TOOLTIP_PRIORITY)
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            };
         };
         let view = (content.build)(window, cx);
         let transition = match (self.is_switching, self.previous_bounds) {
@@ -345,10 +416,6 @@ impl Render for TooltipOverlay {
             },
         };
         let rendered = (self.renderer)(view, transition, window, cx);
-        let placeholder = self
-            .native_placeholder
-            .get_or_insert_with(|| cx.new(|_| EmptyView).into())
-            .clone();
         deferred(
             div()
                 .child(
@@ -359,18 +426,7 @@ impl Render for TooltipOverlay {
                         })
                         .child(rendered),
                 )
-                // GPUI draws only the last tooltip requested in a frame, and
-                // this layer is prepainted after the content and its popups.
-                .child(canvas(
-                    move |_, window, _| {
-                        window.set_tooltip(AnyTooltip {
-                            view: placeholder,
-                            mouse_position: window.mouse_position(),
-                            check_visible_and_update: Rc::new(|_, _, _| true),
-                        });
-                    },
-                    |_, _, _, _| {},
-                )),
+                .child(self.hold_native_place(cx)),
         )
         .with_priority(TOOLTIP_PRIORITY)
         .into_any_element()
@@ -550,6 +606,61 @@ mod tests {
             state.update(cx, |tooltip, cx| tooltip.hide(cx));
         });
         cx.update(|_, cx| assert!(state.read(cx).content.is_none()));
+    }
+
+    /// Hiding on leave takes effect in the next frame, with no timer to wait
+    /// for, and the grace period still spares the next trigger the show delay.
+    #[gpui::test]
+    fn a_tooltip_that_hides_on_leave_is_gone_at_the_next_frame(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        type Ask<'a> = &'a dyn Fn(&mut TooltipOverlay, &mut Window, &mut Context<TooltipOverlay>);
+
+        cx.update(|cx| TooltipDefaults::new().with_hide_on_leave(true).install(cx));
+        let (state, cx) = cx.add_window_view(|_, _| TooltipOverlay::new());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let built = Rc::new(Cell::new(false));
+        let request = || {
+            let built = built.clone();
+            TooltipRequest::new(bounds(0., 0., 20., 20.), move |_, cx| {
+                built.set(true);
+                cx.new(|_| gpui::Empty).into()
+            })
+        };
+        // Requests and draws in one update, so that no task runs in between.
+        let shown = |cx: &mut gpui::VisualTestContext, ask: Ask| {
+            built.set(false);
+            cx.update(|window, cx| {
+                state.update(cx, |tooltip, cx| ask(tooltip, window, cx));
+                window.draw(cx).clear(cx);
+            });
+            built.get()
+        };
+
+        assert!(!shown(cx, &|tooltip, window, cx| {
+            tooltip.request_show(request(), window, cx)
+        }));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(shown(cx, &|_, _, _| {}));
+
+        assert!(!shown(cx, &|tooltip, window, cx| {
+            tooltip.request_hide(window, cx)
+        }));
+        cx.executor().advance_clock(Duration::from_millis(299));
+        cx.run_until_parked();
+        assert!(shown(cx, &|tooltip, window, cx| {
+            tooltip.request_show(request(), window, cx)
+        }));
+
+        assert!(!shown(cx, &|tooltip, window, cx| {
+            tooltip.request_hide(window, cx)
+        }));
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(!shown(cx, &|tooltip, window, cx| {
+            tooltip.request_show(request(), window, cx)
+        }));
     }
 
     #[gpui::test]

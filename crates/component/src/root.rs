@@ -11,7 +11,7 @@ use crate::{
 };
 use gpui::{
     App, AppContext, Bounds, Context, DefiniteLength, DispatchPhase, ElementId, Entity,
-    FocusHandle, GlobalElementId, InteractiveElement, IntoElement, MouseMoveEvent,
+    FocusHandle, GlobalElementId, InteractiveElement, IntoElement, MouseExitEvent, MouseMoveEvent,
     ParentElement as _, Pixels, Render, RenderOnce, Styled, WeakFocusHandle, Window, canvas,
     deferred, div, prelude::FluentBuilder as _,
 };
@@ -34,6 +34,10 @@ pub(crate) struct WindowState {
     /// Bounds of the tooltip trigger last pressed, whose tooltip stays
     /// dismissed until the pointer moves outside them.
     tooltip_pressed_trigger: Option<Bounds<Pixels>>,
+    /// Whether the pointer is outside the window, where no tooltip shows.
+    tooltip_pointer_outside: bool,
+    /// What [`Window::is_window_hovered`] said when the pointer last moved.
+    pub(crate) tooltip_window_hovered: bool,
     pub(crate) native_menu_overlay: Entity<FallbackMenuOverlay>,
     touch_selection_overlay: Entity<WindowTouchSelectionOverlay>,
     sheet_size: Option<DefiniteLength>,
@@ -112,6 +116,8 @@ impl WindowState {
             tooltip_hovered_trigger: None,
             tooltip_trigger_lifetime: std::rc::Weak::new(),
             tooltip_pressed_trigger: None,
+            tooltip_pointer_outside: false,
+            tooltip_window_hovered: false,
             native_menu_overlay: cx.new(|_| FallbackMenuOverlay::new()),
             touch_selection_overlay: cx.new(|cx| WindowTouchSelectionOverlay::new(window, cx)),
             sheet_size: None,
@@ -627,8 +633,9 @@ impl WindowState {
         Some(root.read(cx).tooltip_overlay.clone())
     }
 
-    /// Only the current trigger may request a hide. Hover listeners run in
-    /// reverse paint order, so a new trigger can enter before the old one leaves.
+    /// Only the current trigger may request a hide, and only another one may
+    /// request a show. Hover listeners run in reverse paint order, so a new
+    /// trigger can enter before the old one leaves.
     pub(crate) fn tooltip_overlay_for_trigger(
         trigger: &GlobalElementId,
         lifetime: std::rc::Weak<()>,
@@ -637,17 +644,77 @@ impl WindowState {
         cx: &mut App,
     ) -> Option<Entity<gpui_base::TooltipOverlay>> {
         Self::entity(window, cx)?.update(cx, |state, _| {
+            let is_current = state.tooltip_hovered_trigger.as_ref() == Some(trigger);
+            if hovered == is_current || (hovered && state.tooltip_pointer_outside) {
+                return None;
+            }
             if hovered {
                 state.tooltip_hovered_trigger = Some(trigger.clone());
                 state.tooltip_trigger_lifetime = lifetime;
-            } else if state.tooltip_hovered_trigger.as_ref() == Some(trigger) {
+            } else {
                 state.tooltip_hovered_trigger = None;
                 state.tooltip_trigger_lifetime = std::rc::Weak::new();
-            } else {
-                return None;
             }
             Some(state.tooltip_overlay.clone())
         })
+    }
+
+    /// Whether the window has a current tooltip trigger.
+    pub(crate) fn has_tooltip_trigger(window: &Window, cx: &App) -> bool {
+        Self::try_read(window, cx).is_some_and(|state| state.tooltip_hovered_trigger.is_some())
+    }
+
+    /// Hides tooltips while the pointer is outside the window. A redraw then
+    /// still reports the trigger at its last position as hovered, so only a
+    /// move in the window lets them show again.
+    fn tooltip_pointer_listener(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let exited = cx.entity().downgrade();
+        let moved = exited.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        _ = exited.update(cx, |state, cx| state.tooltip_pointer_left(cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    _ = moved.update(cx, |state, cx| {
+                        state.tooltip_window_hovered = window.is_window_hovered();
+                        if std::mem::take(&mut state.tooltip_pointer_outside) {
+                            state
+                                .tooltip_overlay
+                                .update(cx, |overlay, cx| overlay.set_blocked(false, cx));
+                        }
+                    });
+                });
+            },
+        )
+    }
+
+    fn tooltip_pointer_left(&mut self, cx: &mut Context<Self>) {
+        self.tooltip_pointer_outside = true;
+        self.tooltip_hovered_trigger = None;
+        self.tooltip_trigger_lifetime = std::rc::Weak::new();
+        self.tooltip_pressed_trigger = None;
+        self.tooltip_overlay
+            .update(cx, |overlay, cx| overlay.set_blocked(true, cx));
+    }
+
+    /// Catches a pointer that left without a [`MouseExitEvent`], which GPUI
+    /// does not send on Windows. It redraws the window instead, with
+    /// [`Window::is_window_hovered`] turned off. On macOS that follows the
+    /// window being active, so there a tooltip also goes with the focus.
+    fn dismiss_tooltip_of_unhovered_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tooltip_window_hovered || window.is_window_hovered() {
+            return;
+        }
+        self.tooltip_window_hovered = false;
+        // The overlay cannot ask for a frame while this one is drawn.
+        cx.defer_in(window, |state, _, cx| state.tooltip_pointer_left(cx));
     }
 
     fn dismiss_removed_tooltip(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -728,6 +795,7 @@ impl WindowState {
 impl gpui_base::RootPlugin for WindowState {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_removed_tooltip(window, cx);
+        self.dismiss_tooltip_of_unhovered_window(window, cx);
         window.set_rem_size(cx.theme().font_size);
         TextSelection::activate_scope(self.active_text_selection_scope(), window, cx);
     }
@@ -772,6 +840,7 @@ impl Render for WindowState {
             .child(WindowStateLayers { root: cx.entity() })
             .child(self.touch_selection_overlay.clone())
             .child(self.tooltip_overlay.clone())
+            .child(self.tooltip_pointer_listener(cx))
             .children(self.tooltip_press_listener(cx))
             .child(self.native_menu_overlay.clone())
     }
