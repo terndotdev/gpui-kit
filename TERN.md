@@ -55,8 +55,8 @@ one copy of each.
     only while the row is hovered, counts as removed, so its tooltip goes when
     a scroll or a key press hides the row under a still pointer.
 
-- `TextareaState::set_line_layout` gives selected source lines a font family
-  or hides their display rows without editing the text (terndotdev/tern#1190).
+- `TextareaState::set_line_layout` gives source line ranges a font family and
+  padding, or hides their display rows without editing the text (terndotdev/tern#1190).
   The composer uses it for the body and closing fence of a code block.
   Ordinary textareas keep their previous layout.
 

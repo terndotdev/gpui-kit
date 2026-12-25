@@ -297,13 +297,31 @@ impl DisplayMap {
         self.wrap_map.wrapper().line_family(row)
     }
 
+    pub(crate) fn padding_at(&self, row: usize) -> (Pixels, gpui::Edges<Pixels>) {
+        self.wrap_map.wrapper().padding_at(row)
+    }
+
+    pub(crate) fn extra_height(&self) -> Pixels {
+        self.wrap_map.wrapper().extra_height()
+    }
+
+    pub(crate) fn display_top(&self, row: usize, line_height: f64) -> f64 {
+        let y = row as f64 * line_height;
+        if self.extra_height() == gpui::px(0.) {
+            return y;
+        }
+        let (before, edges) = self.padding_at(self.display_row_to_buffer_line(row));
+        y + f64::from(f32::from(before + edges.top))
+    }
+
     pub(crate) fn set_line_layout(
         &mut self,
         fonts: Vec<(Range<usize>, gpui::SharedString)>,
+        padding: Vec<(Range<usize>, gpui::Edges<Pixels>)>,
         hidden: Vec<usize>,
         cx: &mut App,
     ) -> bool {
-        let rewrapped = self.wrap_map.set_line_fonts(fonts, cx);
+        let rewrapped = self.wrap_map.set_line_styles(fonts, padding, cx);
         let hidden_changed = self.fold_map.set_concealed(hidden);
         if rewrapped || hidden_changed {
             self.rebuild_fold_projection();

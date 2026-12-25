@@ -3296,7 +3296,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .display_map
             .offset_to_display_row(offset, self.line_end_affinity_at(offset));
         let line_height_f64 = f64::from(f32::from(line_height));
-        let row_offset_y_f64 = line_height_f64 * (display_row as f64);
+        let row_offset_y_f64 = self.display_map.display_top(display_row, line_height_f64);
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
         // in layout_cursors, so shifting the text here would cause a first-click visual jump.
@@ -13602,7 +13602,20 @@ mod tests {
         visual.update(|window, cx| {
             view.input.update(cx, |state, cx| {
                 state.set_selected_range(6..6, cx);
-                state.set_line_layout(vec![(1..3, "monospace".into())], vec![3], cx);
+                state.set_line_layout(
+                    vec![(1..3, "monospace".into())],
+                    vec![(
+                        1..3,
+                        gpui::Edges {
+                            top: px(16.),
+                            bottom: px(12.),
+                            left: px(6.),
+                            right: px(6.),
+                        },
+                    )],
+                    vec![3],
+                    cx,
+                );
             });
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -13620,7 +13633,19 @@ mod tests {
                 assert_eq!(state.scroll_rows(), 4);
                 assert!(state.row_bounds(3).is_none());
                 assert_eq!(
-                    state.row_bounds(2).unwrap().bottom(),
+                    state.row_bounds(0).unwrap().bottom() + px(16.),
+                    state.row_bounds(1).unwrap().top()
+                );
+                assert_eq!(
+                    state.range_to_bounds(&(6..6)).unwrap().left(),
+                    state.range_to_bounds(&(0..0)).unwrap().left() + px(6.)
+                );
+                assert_eq!(
+                    state.row_bounds(1).unwrap().bottom(),
+                    state.row_bounds(2).unwrap().top()
+                );
+                assert_eq!(
+                    state.row_bounds(2).unwrap().bottom() + px(12.),
                     state.row_bounds(4).unwrap().top()
                 );
                 let bounds = state.text_bounds().unwrap();
@@ -13637,14 +13662,24 @@ mod tests {
                         .unwrap();
                     assert_eq!(hit.area, InputHitArea::Text { offset });
                 }
+                // The caret, hit test and platform IME share the padded origin.
+                let caret = state.prepaint_caret_geometry().unwrap().cursor_bounds();
+                let start = state.range_to_bounds(&(6..6)).unwrap();
+                assert!((caret.left() - start.left()).abs() <= px(1.));
+                assert!((caret.center().y - start.center().y).abs() <= px(1.));
+                let inset = state
+                    .hit_test(point(start.left() - px(3.), start.center().y))
+                    .unwrap();
+                assert_eq!(inset.area, InputHitArea::Text { offset: 6 });
                 // Source motion can enter the concealed line in either direction.
                 assert_eq!(state.previous_boundary(19), 18);
                 assert_eq!(state.next_boundary(11), 12);
                 state.set_selected_range(13..13, cx);
-                state.set_line_layout(vec![], vec![3], cx);
+                state.set_line_layout(vec![], vec![], vec![3], cx);
                 assert_eq!(state.display_map().display_row_count(), 5);
                 assert!(state.display_map().line_family(1).is_none());
-                state.set_line_layout(vec![], vec![], cx);
+                state.set_line_layout(vec![], vec![], vec![], cx);
+                assert_eq!(state.display_map().extra_height(), px(0.));
                 assert_eq!(state.value(), text);
             });
         });
@@ -14077,12 +14112,15 @@ impl InputBaseState<crate::input::TextareaMode> {
 
     /// Set temporary layout for zero-based source lines, without changing
     /// the text or undo history. Font ranges are half-open and disjoint.
+    /// Padding ranges are disjoint visible lines. Top and bottom apply to
+    /// the first and last line, left and right to every visual row.
     /// Hidden lines occupy no display rows. Reapply with the current lines
     /// after edits or selection changes, leaving the selection visible.
     /// Empty lists restore the default layout.
     pub fn set_line_layout(
         &mut self,
         mut fonts: Vec<(Range<usize>, SharedString)>,
+        mut padding: Vec<(Range<usize>, gpui::Edges<Pixels>)>,
         mut hidden: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
@@ -14101,7 +14139,16 @@ impl InputBaseState<crate::input::TextareaMode> {
                 ..=self.text.offset_to_point(selection.end).row;
             hidden.retain(|&row| row < self.text.lines_len() && !selected.contains(&row));
         }
-        if self.display_map.set_line_layout(fonts, hidden, cx) {
+        padding.sort_by_key(|(rows, _)| rows.start);
+        let mut end = 0;
+        padding.retain(|(rows, _)| {
+            if rows.is_empty() || rows.start < end || rows.end > self.text.lines_len() {
+                return false;
+            }
+            end = rows.end;
+            true
+        });
+        if self.display_map.set_line_layout(fonts, padding, hidden, cx) {
             self.mode.update_auto_grow(&self.display_map);
             cx.notify();
         }

@@ -144,12 +144,13 @@ impl WrapMap {
         self.wrapper.prepare_wrap_width(wrap_width);
     }
 
-    pub(super) fn set_line_fonts(
+    pub(super) fn set_line_styles(
         &mut self,
         fonts: Vec<(Range<usize>, gpui::SharedString)>,
+        padding: Vec<(Range<usize>, gpui::Edges<Pixels>)>,
         cx: &mut App,
     ) -> bool {
-        self.wrapper.set_line_fonts(fonts, cx)
+        self.wrapper.set_line_styles(fonts, padding, cx)
     }
 
     /// Set font parameters
