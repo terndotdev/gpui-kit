@@ -1,8 +1,8 @@
 # tern's GPUI Kit
 
-This branch, `tern/v0.11.0-tooltip-hide`, starts from upstream
+This branch, `tern/v0.11.0-textarea-layout`, starts from upstream
 `2a6a1ba3cbf6eb2308552fd6808b709c33335801` with one
-upstream commit backported and six changes of tern's own, for
+upstream commit backported and seven changes of tern's own, for
 [tern](https://github.com/terndotdev/tern). tern takes every crate of this
 workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
 one copy of each.
@@ -54,6 +54,12 @@ one copy of each.
   - A trigger that is laid out but invisible, such as a row's button that shows
     only while the row is hovered, counts as removed, so its tooltip goes when
     a scroll or a key press hides the row under a still pointer.
+- `TextareaState::set_line_layout` gives source line ranges a font family and
+  padding, or hides their display rows without editing the text (terndotdev/tern#1190).
+  The composer uses it for the body and closing fence of a code block.
+  `TextareaState::set_collapsed_ranges` gives surplus opening markers and
+  whitespace zero width until the caret or a selection enters them.
+  Ordinary textareas keep their previous layout.
 
 ## Updating the fork
 
@@ -74,19 +80,20 @@ Check Korean composition with the macOS 2-Set input method and confirm an
 external query replaces the field. Keep upstream ReplaceNext and ReplaceAll
 tests alongside the composition tests. Record results before promotion.
 
-To roll back, restore both tern manifests from before the pin change
-(kit `4da98dc93f7e2d6131140843198048c2553602a3`, and
-`689c23ee5acc77390744f42eed8cfcaf2cfa6dca` before the move to this base).
+To roll back the textarea change, restore the previous composer code, both
+tern manifests and the lockfile from before the pin change
+(kit `77de69f2e8003c4013df73f3e4f215ea2b953c60`).
 
 ## When it goes away
 
 When tern moves to a GPUI Kit release that contains d99c5b2, title bar regions,
 the two search panel changes, shift-click on a link, compact window control
-highlights and tooltips that go when the pointer does, it drops this fork
-for GPUI Kit. Until upstream has the last six, a newer release needs them
+highlights, tooltip dismissal and textarea line layout, it drops this fork
+for GPUI Kit. Until upstream has the last seven, a newer release needs them
 carried over onto it.
 
 The older branches stay as they are, since older tern commits point at them:
+`tern/v0.11.0-tooltip-hide` lacks the textarea layout methods,
 `tern/v0.11.0-sync-2a6a1ba3` lacks the tooltips that go when the pointer does,
 `tern/v0.11.0-shift-link` lacks compact window control highlights,
 `tern/v0.11.0-find-width` lacks the shift-click on a link,

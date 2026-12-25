@@ -501,10 +501,31 @@ impl<'a> sum_tree::Dimension<'a, LineSummary> for WrapRows {
     }
 }
 
+fn family_at(
+    fonts: &[(Range<usize>, gpui::SharedString)],
+    row: usize,
+) -> Option<&gpui::SharedString> {
+    let index = fonts.partition_point(|(lines, _)| lines.end <= row);
+    let (lines, family) = fonts.get(index)?;
+    lines.contains(&row).then_some(family)
+}
+
+/// A non-overlapping run of source lines. Vertical insets apply once,
+/// horizontal insets to every soft wrap. Store the preceding height so
+/// scrolling to a distant line only needs a binary search.
+#[derive(PartialEq)]
+struct PaddedLines {
+    rows: Range<usize>,
+    edges: gpui::Edges<Pixels>,
+    before: Pixels,
+}
+
 /// Used to prepare the text with soft wrap to be get lines to displayed in the Editor.
 ///
 /// After use lines to calculate the scroll size of the Editor.
 pub(crate) struct TextWrapper {
+    padding: Vec<PaddedLines>,
+    line_fonts: Rc<[(Range<usize>, gpui::SharedString)]>,
     text: Rope,
     font: Font,
     font_size: Pixels,
@@ -516,7 +537,7 @@ pub(crate) struct TextWrapper {
     /// The lines by split \n
     pub(crate) lines: SumTree<LineItem>,
 
-    inline_metrics: Rc<[(Range<usize>, Pixels)]>,
+    pub(super) inline_metrics: Rc<[(Range<usize>, Pixels)]>,
     /// Exact native widths avoid reshaping the same prefix when a drag crosses wrap thresholds.
     width_measurements: Rc<std::cell::RefCell<WidthMeasurements>>,
     /// Bumped whenever the lines are wrapped again.
@@ -536,6 +557,8 @@ impl TextWrapper {
     pub(crate) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
         Self {
             text: Rope::new(),
+            padding: Vec::new(),
+            line_fonts: Rc::default(),
             font,
             font_size,
             wrap_width,
@@ -737,6 +760,67 @@ impl TextWrapper {
         self.fast_non_ascii = enabled;
     }
 
+    pub(super) fn extra_height(&self) -> Pixels {
+        self.padding
+            .last()
+            .map_or(px(0.), |p| p.before + p.edges.top + p.edges.bottom)
+    }
+
+    /// Height before this line, excluding its own top and bottom insets.
+    pub(super) fn padding_at(&self, row: usize) -> (Pixels, gpui::Edges<Pixels>) {
+        let i = self.padding.partition_point(|run| run.rows.end <= row);
+        let Some(run) = self.padding.get(i) else {
+            return (self.extra_height(), Default::default());
+        };
+        if row < run.rows.start {
+            return (run.before, Default::default());
+        }
+        let mut edges = run.edges;
+        let mut before = run.before;
+        if row > run.rows.start {
+            before += edges.top;
+            edges.top = px(0.);
+        }
+        if row + 1 < run.rows.end {
+            edges.bottom = px(0.);
+        }
+        (before, edges)
+    }
+
+    pub(super) fn set_line_styles(
+        &mut self,
+        fonts: Vec<(Range<usize>, gpui::SharedString)>,
+        padding: Vec<(Range<usize>, gpui::Edges<Pixels>)>,
+        cx: &mut App,
+    ) -> bool {
+        let mut before = px(0.);
+        let padding: Vec<_> = padding
+            .into_iter()
+            .map(|(rows, edges)| {
+                let run = PaddedLines {
+                    rows,
+                    edges,
+                    before,
+                };
+                before += edges.top + edges.bottom;
+                run
+            })
+            .collect();
+        if self.line_fonts.as_ref() == fonts && self.padding == padding {
+            return false;
+        }
+        self.padding = padding;
+        self.line_fonts = fonts.into();
+        if self.is_prepared() {
+            self.update_all(&self.text.clone(), cx);
+        }
+        true
+    }
+
+    pub(super) fn line_family(&self, row: usize) -> Option<&gpui::SharedString> {
+        family_at(&self.line_fonts, row)
+    }
+
     pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
         if self.font.eq(&font) && self.font_size == font_size {
             return;
@@ -815,7 +899,7 @@ impl TextWrapper {
         let font_size = self.font_size;
         let wrapping_indent = self.wrapping_indent;
         let tab_stop = tab_stop_width(&text_system, &font, font_size, self.tab_size);
-        let layout = |text: &str| {
+        let layout_with = |text: &str, font: &Font| {
             text_system.layout_line(
                 text,
                 font_size,
@@ -830,6 +914,7 @@ impl TextWrapper {
                 None,
             )
         };
+        let layout = |text: &str| layout_with(text, &font);
         let shaped = |text: &str| expanded_width(&layout(text), text, tab_stop);
         let cached = |text: &str| measurements.borrow_mut().measure(text, || shaped(text));
         let glyph_starts = |text: &str| {
@@ -858,6 +943,8 @@ impl TextWrapper {
         let mut char_widths = std::mem::take(&mut self.char_widths);
         #[cfg(test)]
         let fast_non_ascii = self.fast_non_ascii;
+        let line_fonts = self.line_fonts.clone();
+        let tab_size = self.tab_size;
         let mut wrap_line = |line_str: &str, wrap_width: Pixels, line_start: usize| {
             let mut fragments = Vec::new();
             let mut offset = 0;
@@ -879,6 +966,34 @@ impl TextWrapper {
                 }
                 fragments.push(LineFragment::element(*width, range.len()));
                 offset = range.end;
+            }
+            // Font overrides need their own glyph metrics. The normal
+            // prefix cache and monospace fast path belong to the base font.
+            if !line_fonts.is_empty()
+                && let Some(family) =
+                    family_at(&line_fonts, changed_text.offset_to_point(line_start).row)
+            {
+                let mut line_font = font.clone();
+                line_font.family = family.clone();
+                if fragments.is_empty() {
+                    let stop = tab_stop_width(&text_system, &line_font, font_size, tab_size);
+                    return measured_wrap(
+                        line_str,
+                        wrap_width,
+                        wrapping_indent,
+                        &mut scratch,
+                        |text| expanded_width(&layout_with(text, &line_font), text, stop),
+                    );
+                }
+                if offset < line_str.len() {
+                    fragments.push(LineFragment::text(&line_str[offset..]));
+                }
+                return MeasuredWrap::uncached(
+                    text_system
+                        .line_wrapper(line_font, font_size)
+                        .wrap_line(&fragments, wrap_width, gpui::IndentAdjustment::SameIndent)
+                        .collect(),
+                );
             }
             if fragments.is_empty() {
                 if let Some(monospace) = &monospace
@@ -1065,7 +1180,7 @@ impl TextWrapper {
 
         let mut lines = LinesFrom::new(changed_text, new_start_row);
         // line not contains `\n`.
-        for _ in new_start_row..=new_end_row {
+        for row in new_start_row..=new_end_row {
             let (line_start, line_str) = lines
                 .next()
                 .unwrap_or((changed_text.len(), Cow::Borrowed("")));
@@ -1084,6 +1199,15 @@ impl TextWrapper {
 
             // If wrap_width is Pixels::MAX, skip wrapping to disable word wrap
             if let Some(wrap_width) = wrap_width {
+                let (_, edges) = self.padding_at(row);
+                let wrap_width = if edges.left + edges.right > px(0.) {
+                    // The measured interval is relative to the inner width.
+                    // Recheck padded rows on resize, keeping plain rows cached.
+                    valid_widths = WidthRange::empty();
+                    (wrap_width - edges.left - edges.right).max(px(1.))
+                } else {
+                    wrap_width
+                };
                 match self.wrapping_indent {
                     WrappingIndent::Same => {
                         // Here only have wrapped line, if there is no wrap meet, the `line_wraps`
@@ -1354,6 +1478,8 @@ pub(crate) struct LineLayout {
     /// Extra left offset applied to continuation wrapped lines, used to reserve the first line's
     /// indentation when [`WrappingIndent::Same`] is used.
     pub(crate) wrap_indent: Pixels,
+    /// Left and right padding of the whole paragraph, including its first row.
+    pub(crate) insets: (Pixels, Pixels),
     pub(crate) longest_width: Pixels,
     /// The edge this line's rows are aligned to.
     pub(crate) align: TextAlign,
@@ -1372,6 +1498,7 @@ impl LineLayout {
             longest_width: px(0.),
             align: TextAlign::Left,
             wrapped_lines: SmallVec::new(),
+            insets: (px(0.), px(0.)),
             wrap_indent: px(0.),
             whitespace_chars: Vec::new(),
             whitespace_indicators: None,
@@ -1423,7 +1550,9 @@ impl LineLayout {
     /// Each visual line is aligned on its own, by its own width, as it is
     /// painted, so the caret, a selection and a click land where it is drawn.
     pub(crate) fn row_x(&self, line_index: usize, content_width: Pixels) -> Pixels {
-        let indent = self.line_indent(line_index);
+        let (left, right) = self.insets;
+        let content_width = content_width - left - right;
+        let indent = left + self.line_indent(line_index);
         let width = self
             .wrapped_lines
             .get(line_index)
@@ -1791,6 +1920,52 @@ mod tests {
             None,
             platform.text_system(),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn line_fonts_wrap_like_the_same_text_shaped_on_its_own() {
+        let cx = shaping_test_context();
+        cx.update(|cx| {
+            let body = "iii WWW\t한글 ".repeat(8);
+            let text = Rope::from(format!("{body}\n{body}\n{body}"));
+            let mono = gpui::font("monospace");
+            let mut mixed = TextWrapper::new(test_font(), px(14.), Some(px(130.)));
+            let mut plain = TextWrapper::new(test_font(), px(14.), Some(px(130.)));
+            let mut code = TextWrapper::new(mono.clone(), px(14.), Some(px(130.)));
+            for wrapper in [&mut mixed, &mut plain, &mut code] {
+                wrapper.prepare_if_need(&text, cx);
+            }
+            mixed.set_line_styles(
+                vec![(1..2, mono.family)],
+                vec![(
+                    1..2,
+                    gpui::Edges {
+                        left: px(6.),
+                        right: px(6.),
+                        ..Default::default()
+                    },
+                )],
+                cx,
+            );
+            for width in [130., 90., 205.] {
+                code.set_wrap_width(Some(px(width - 12.)), cx);
+                for wrapper in [&mut mixed, &mut plain] {
+                    wrapper.set_wrap_width(Some(px(width)), cx);
+                }
+                for (row, reference) in [(0, &plain), (1, &code), (2, &plain)] {
+                    assert_eq!(
+                        mixed.line(row).unwrap().wrapped_lines,
+                        reference.line(row).unwrap().wrapped_lines
+                    );
+                }
+            }
+            mixed.set_line_styles(vec![], vec![], cx);
+            assert_eq!(
+                mixed.line(1).unwrap().wrapped_lines,
+                plain.line(1).unwrap().wrapped_lines
+            );
+        });
     }
 
     #[cfg(target_os = "linux")]

@@ -458,6 +458,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
     pub(super) token_presentation: super::InlineTokenPresentation,
+    /// Presentation only. The underlying bytes remain individually editable.
+    pub(super) collapsed_ranges: Vec<Range<usize>>,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
     /// start offset; used for hover payloads and stale-hover reconciliation.
@@ -824,6 +826,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         &self.display_map
     }
 
+    pub(super) fn scroll_rows(&self) -> usize {
+        if self.is_code_editor() {
+            self.display_map.wrap_row_count() + self.display_map.spacer_row_count()
+        } else {
+            self.display_map.display_row_count()
+        }
+    }
+
     /// Wrap the text for `font`, `font_size` and `width` before the first
     /// layout, so that [`DisplayMap::wrap_row_count`] is known on the first frame.
     ///
@@ -1040,6 +1050,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             token_bounds: Default::default(),
             hovered_token: None,
             pending_token_hover_exits: Vec::new(),
+            collapsed_ranges: Vec::new(),
             token_layout_cache: None,
             pressed_token: None,
             selections: Selections::default(),
@@ -3288,7 +3299,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .display_map
             .offset_to_display_row(offset, self.line_end_affinity_at(offset));
         let line_height_f64 = f64::from(f32::from(line_height));
-        let row_offset_y_f64 = line_height_f64 * (display_row as f64);
+        let row_offset_y_f64 = self.display_map.display_top(display_row, line_height_f64);
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
         // in layout_cursors, so shifting the text here would cause a first-click visual jump.
@@ -3564,6 +3575,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         selection_after: Option<CursorSelection>,
     ) -> bool {
         self.document_revision = self.document_revision.wrapping_add(1);
+        self.collapsed_ranges.clear();
         let token_delta = self.edit_tokens(range, new_text.len());
         if self.undo_manager.is_ignoring() {
             return false;
@@ -13586,6 +13598,143 @@ mod tests {
     }
 
     #[gpui::test]
+    fn collapsed_bytes_share_one_caret_position_and_reappear_for_editing(cx: &mut TestAppContext) {
+        let text = "abcXYZ   label\nabc label";
+        let view =
+            InputView::build_textarea(cx, move |state| state.auto_grow(1, 10).default_value(text));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+                state.set_collapsed_ranges(vec![3..8], cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            view.input.update(cx, |state, cx| {
+                let start = state.range_to_bounds(&(3..3)).unwrap();
+                assert_eq!(start, state.range_to_bounds(&(8..8)).unwrap());
+                let cell = state.range_to_bounds(&(9..10)).unwrap();
+                assert_eq!(
+                    cell.left(),
+                    state.range_to_bounds(&(19..20)).unwrap().left()
+                );
+                assert_eq!(
+                    state
+                        .hit_test(point(cell.left() + px(0.1), cell.center().y))
+                        .unwrap()
+                        .area,
+                    InputHitArea::Text { offset: 9 }
+                );
+                assert_eq!(state.previous_boundary(8), 7);
+                let bounds = state.text_bounds().unwrap();
+                assert_eq!(
+                    state.bounds_for_range(9..10, bounds, window, cx).unwrap(),
+                    cell
+                );
+                state.set_selected_range(4..5, cx);
+                state.set_collapsed_ranges(vec![3..8], cx);
+            });
+            window.draw(cx).clear(cx);
+            view.input.read_with(cx, |state, _| {
+                assert!(state.range_to_bounds(&(3..8)).unwrap().size.width > px(0.));
+                assert_eq!(state.value(), text);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn textarea_line_layout_keeps_source_geometry_for_clicks_and_ime(cx: &mut TestAppContext) {
+        let text = "plain\ncode\n\nmarker\nafter";
+        let view =
+            InputView::build_textarea(cx, move |state| state.auto_grow(1, 10).default_value(text));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(6..6, cx);
+                state.set_line_layout(
+                    vec![(1..3, "monospace".into())],
+                    vec![(
+                        1..3,
+                        gpui::Edges {
+                            top: px(16.),
+                            bottom: px(12.),
+                            left: px(6.),
+                            right: px(6.),
+                        },
+                    )],
+                    vec![3],
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+        visual.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                assert_eq!(state.value(), text);
+                let map = state.display_map();
+                assert_eq!(map.wrap_row_count(), 5);
+                assert_eq!(map.display_row_count(), 4);
+                assert_eq!(map.line_family(0), None);
+                assert_eq!(map.line_family(1).unwrap().as_ref(), "monospace");
+                assert_eq!(map.line_family(4), None);
+                assert_eq!(state.mode.rows(), 4);
+                assert_eq!(state.scroll_rows(), 4);
+                assert!(state.row_bounds(3).is_none());
+                assert_eq!(
+                    state.row_bounds(0).unwrap().bottom() + px(16.),
+                    state.row_bounds(1).unwrap().top()
+                );
+                assert_eq!(
+                    state.range_to_bounds(&(6..6)).unwrap().left(),
+                    state.range_to_bounds(&(0..0)).unwrap().left() + px(6.)
+                );
+                assert_eq!(
+                    state.row_bounds(1).unwrap().bottom(),
+                    state.row_bounds(2).unwrap().top()
+                );
+                assert_eq!(
+                    state.row_bounds(2).unwrap().bottom() + px(12.),
+                    state.row_bounds(4).unwrap().top()
+                );
+                let bounds = state.text_bounds().unwrap();
+                for offset in [0, 6, 8, 19, 21] {
+                    let cell = state
+                        .bounds_for_range(offset..offset + 1, bounds, window, cx)
+                        .unwrap();
+                    assert_eq!(
+                        state.character_index_for_point(cell.center(), window, cx),
+                        Some(offset)
+                    );
+                    let hit = state
+                        .hit_test(point(cell.left() + px(0.1), cell.center().y))
+                        .unwrap();
+                    assert_eq!(hit.area, InputHitArea::Text { offset });
+                }
+                // The caret, hit test and platform IME share the padded origin.
+                let caret = state.prepaint_caret_geometry().unwrap().cursor_bounds();
+                let start = state.range_to_bounds(&(6..6)).unwrap();
+                assert!((caret.left() - start.left()).abs() <= px(1.));
+                assert!((caret.center().y - start.center().y).abs() <= px(1.));
+                let inset = state
+                    .hit_test(point(start.left() - px(3.), start.center().y))
+                    .unwrap();
+                assert_eq!(inset.area, InputHitArea::Text { offset: 6 });
+                // Source motion can enter the concealed line in either direction.
+                assert_eq!(state.previous_boundary(19), 18);
+                assert_eq!(state.next_boundary(11), 12);
+                state.set_selected_range(13..13, cx);
+                state.set_line_layout(vec![], vec![], vec![3], cx);
+                assert_eq!(state.display_map().display_row_count(), 5);
+                assert!(state.display_map().line_family(1).is_none());
+                state.set_line_layout(vec![], vec![], vec![], cx);
+                assert_eq!(state.display_map().extra_height(), px(0.));
+                assert_eq!(state.value(), text);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn character_index_for_point_finds_each_letter_where_it_is_drawn(cx: &mut TestAppContext) {
         // With a gutter and without, on the first line and on the lines after it.
         for line_number in [true, false] {
@@ -14008,6 +14157,86 @@ impl InputBaseState<crate::input::TextareaMode> {
     /// default plain-text layout needs no adjustment here.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_in_mode(window, cx)
+    }
+
+    /// Collapse disjoint single-line UTF-8 byte ranges to zero width.
+    /// Unlike inline tokens, these ranges never change editing or clipboard
+    /// boundaries. Reapply with the current ranges after edits and selections.
+    pub fn set_collapsed_ranges(&mut self, mut ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        let selection = self.selected_range();
+        let tokens = self.token_spans();
+        ranges.sort_by_key(|range| range.start);
+        let mut end = 0;
+        ranges.retain(|range| {
+            if range.is_empty()
+                || range.start < end
+                || range.end > self.text.len()
+                || !self.text.is_char_boundary(range.start)
+                || !self.text.is_char_boundary(range.end)
+                || (range.start < selection.end && selection.start < range.end)
+                || self.text.offset_to_point(range.start).row
+                    != self.text.offset_to_point(range.end).row
+            {
+                return false;
+            }
+            let first = tokens.partition_point(|span| span.range().end <= range.start);
+            if tokens
+                .get(first)
+                .is_some_and(|span| span.range().start < range.end)
+            {
+                return false;
+            }
+            end = range.end;
+            true
+        });
+        if ranges != self.collapsed_ranges {
+            self.collapsed_ranges = ranges;
+            cx.notify();
+        }
+    }
+
+    /// Set temporary layout for zero-based source lines, without changing
+    /// the text or undo history. Font ranges are half-open and disjoint.
+    /// Padding ranges are disjoint visible lines. Top and bottom apply to
+    /// the first and last line, left and right to every visual row.
+    /// Hidden lines occupy no display rows. Reapply with the current lines
+    /// after edits or selection changes, leaving the selection visible.
+    /// Empty lists restore the default layout.
+    pub fn set_line_layout(
+        &mut self,
+        mut fonts: Vec<(Range<usize>, SharedString)>,
+        mut padding: Vec<(Range<usize>, gpui::Edges<Pixels>)>,
+        mut hidden: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        fonts.sort_by_key(|(rows, _)| rows.start);
+        let mut end = 0;
+        fonts.retain(|(rows, _)| {
+            if rows.is_empty() || rows.start < end {
+                return false;
+            }
+            end = rows.end;
+            true
+        });
+        if !hidden.is_empty() {
+            let selection = self.selected_range();
+            let selected = self.text.offset_to_point(selection.start).row
+                ..=self.text.offset_to_point(selection.end).row;
+            hidden.retain(|&row| row < self.text.lines_len() && !selected.contains(&row));
+        }
+        padding.sort_by_key(|(rows, _)| rows.start);
+        let mut end = 0;
+        padding.retain(|(rows, _)| {
+            if rows.is_empty() || rows.start < end || rows.end > self.text.lines_len() {
+                return false;
+            }
+            end = rows.end;
+            true
+        });
+        if self.display_map.set_line_layout(fonts, padding, hidden, cx) {
+            self.mode.update_auto_grow(&self.display_map);
+            cx.notify();
+        }
     }
 
     pub fn set_auto_grow(&mut self, min_rows: usize, max_rows: usize, cx: &mut Context<Self>) {

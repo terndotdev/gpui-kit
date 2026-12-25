@@ -1235,8 +1235,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         let line_height_f64 = f64::from(f32::from(line_height));
-        let total_wrapped_lines =
-            state.display_map.wrap_row_count() + state.display_map.spacer_row_count();
+        let total_wrapped_lines = state.scroll_rows();
         let empty_bottom = empty_bottom_height(
             state.is_code_editor(),
             state.scroll_beyond_last_line,
@@ -1244,7 +1243,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_height,
         );
         let scroll_height_f64 = fit_content_height_f64(
-            total_wrapped_lines as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
+            total_wrapped_lines as f64 * line_height_f64
+                + f64::from(f32::from(state.display_map.extra_height()))
+                + f64::from(f32::from(empty_bottom)),
             f64::from(f32::from(bounds_size.height)),
             window.scale_factor(),
         );
@@ -1299,7 +1300,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 viewport_visible_lines(bounds_size.height, line_height),
                 line_height,
             );
-            let cursor_y_f64 = line_height_f64 * (display_row_for(cursor) as f64);
+            let cursor_y_f64 = state
+                .display_map
+                .display_top(display_row_for(cursor), line_height_f64);
             scroll_y = reveal_row_f64(
                 scroll_y,
                 cursor_y_f64,
@@ -1310,12 +1313,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             resize_reveal_owned = reveal_on_resize;
 
             if selection.reversed {
-                let start_y_f64 = line_height_f64 * (display_row_for(selected_range.start) as f64);
+                let start_y_f64 = state
+                    .display_map
+                    .display_top(display_row_for(selected_range.start), line_height_f64);
                 if scroll_y + start_y_f64 < 0.0 {
                     scroll_y = -start_y_f64;
                 }
             } else {
-                let end_y_f64 = line_height_f64 * (display_row_for(selected_range.end) as f64);
+                let end_y_f64 = state
+                    .display_map
+                    .display_top(display_row_for(selected_range.end), line_height_f64);
                 if scroll_y + end_y_f64 <= 0.0 {
                     scroll_y = -end_y_f64;
                 }
@@ -1359,6 +1366,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 let line_start = last_layout.visible_line_byte_offsets[vi];
                 let local = offset.saturating_sub(line_start);
                 if let Some(pos) = line.position_for_index(local, last_layout, affinity) {
+                    if state.display_map.extra_height() > px(0.) {
+                        let (top, _) = last_layout.row_extents().nth(vi).unwrap();
+                        return point(pos.x, top + pos.y);
+                    }
                     let sub_row = if f32::from(line_height) > 0.0 {
                         (f32::from(pos.y) / f32::from(line_height)).round() as usize
                     } else {
@@ -1813,15 +1824,34 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return (0..0, Vec::new(), 0, px(0.), 0..0);
         }
 
-        // Display rows are uniformly `line_height` tall, so the visible window maps
-        // directly to a display-row range in `f64` without losing precision past 2^24 px.
+        // Keep the uniform-row fast path. With padding, find the last row
+        // starting before the viewport edge, including a partially visible row.
         let viewport_top = (-scroll_top_f64).max(0.0);
         let viewport_bottom = viewport_top + f64::from(f32::from(input_height));
         let line_height_f64 = f64::from(f32::from(line_height));
-        let first_display =
-            ((viewport_top / line_height_f64).floor() as usize).min(display_count - 1);
-        let last_display =
-            ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1);
+        let (first_display, last_display) = if state.display_map.extra_height() == px(0.) {
+            (
+                ((viewport_top / line_height_f64).floor() as usize).min(display_count - 1),
+                ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1),
+            )
+        } else {
+            let at = |y| {
+                let (mut lo, mut hi) = (0, display_count);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if state.display_map.display_top(mid, line_height_f64) <= y {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.saturating_sub(1)
+            };
+            (
+                at(viewport_top),
+                (at(viewport_bottom) + 1).min(display_count - 1),
+            )
+        };
 
         let start_line = state.display_map.display_row_to_buffer_line(first_display);
         let end_line = state.display_map.display_row_to_buffer_line(last_display);
@@ -1838,8 +1868,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
             None => first_display,
         };
-        let visible_top =
-            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32);
+        let visible_top = px(((anchor_display_row as f64) * line_height_f64
+            + f64::from(f32::from(state.display_map.padding_at(start_line).0))
+            + scroll_top_f64) as f32);
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
 
@@ -2689,6 +2720,40 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .into_any_element()
     }
 
+    /// Wrap and shape with the same ordered byte ranges. A collapsed
+    /// range occupies no width and has no token element or edit behavior.
+    fn apply_inline_metrics(
+        state: &mut InputBaseState<M>,
+        tokens: Rc<[(Range<usize>, Pixels)]>,
+        cx: &mut gpui::Context<InputBaseState<M>>,
+    ) {
+        let metrics = if state.collapsed_ranges.is_empty() {
+            tokens
+        } else {
+            let mut metrics = tokens.to_vec();
+            metrics.extend(
+                state
+                    .collapsed_ranges
+                    .iter()
+                    .cloned()
+                    .map(|range| (range, px(0.))),
+            );
+            metrics.sort_by_key(|(range, _)| range.start);
+            metrics.into()
+        };
+        if state.display_map.inline_metrics() == metrics.as_ref() {
+            return;
+        }
+        state.display_map.set_inline_metrics(metrics, cx);
+        if state.mode.is_auto_grow() {
+            let rows = state.mode.rows();
+            state.mode.update_auto_grow(&state.display_map);
+            if state.mode.rows() != rows {
+                cx.notify();
+            }
+        }
+    }
+
     fn measure_tokens(
         &self,
         width: Pixels,
@@ -2707,7 +2772,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             state.is_single_line() || !state.soft_wrap,
         );
         if !state.tokens_visible() {
-            if state.token_layout_cache.is_none() {
+            if state.token_layout_cache.is_none()
+                && state.collapsed_ranges.is_empty()
+                && state.display_map.inline_metrics().is_empty()
+            {
                 let mut exit = self.state.update(cx, |state, _| {
                     state.token_bounds.clear();
                     state.reconcile_token_hover()
@@ -2721,7 +2789,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 return Default::default();
             }
             self.state.update(cx, |state, cx| {
-                state.display_map.set_inline_metrics(Rc::from([]), cx)
+                Self::apply_inline_metrics(state, Rc::from([]), cx)
             });
             let mut exit = self.state.update(cx, |state, _| {
                 state.token_bounds.clear();
@@ -2864,19 +2932,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
             let metrics = cache.metrics.clone();
             state.token_layout_cache = Some(cache);
-            state.display_map.set_inline_metrics(metrics, cx);
-            if state.mode.is_auto_grow() {
-                let rows = state.mode.rows();
-                state.mode.update_auto_grow(&state.display_map);
-                if state.mode.rows() != rows {
-                    cx.notify();
-                }
-            }
+            Self::apply_inline_metrics(state, metrics, cx);
         });
         elements
     }
 
-    fn layout_token_lines(
+    fn layout_inline_lines(
+        rows: &[usize],
         state: &InputBaseState<M>,
         last_layout: &LastLayout,
         font_size: Pixels,
@@ -2884,18 +2946,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         window: &mut Window,
     ) -> Vec<LineLayout> {
         use crate::input::display_map::{InlineFragment, InputLine};
-        let spans = state.token_spans();
-        let cache = state
-            .token_layout_cache
-            .as_ref()
-            .expect("tokens measured before shaping");
+        let metrics = state.display_map.inline_metrics();
         let mut run_offset = 0;
-        last_layout
-            .visible_buffer_lines
-            .iter()
+        rows.iter()
             .map(|&row| {
                 let line_start = state.text.line_start_offset(row);
                 let text: String = state.text.slice_line(row).into();
+                if !state.is_code_editor() {
+                    run_offset = line_start - last_layout.visible_range_offset.start;
+                }
+                let part_runs = |part: &Range<usize>| {
+                    let mut part_runs = runs_for_range(runs, run_offset, part);
+                    if let Some(family) = state.display_map.line_family(row) {
+                        for run in &mut part_runs {
+                            run.font.family = family.clone();
+                        }
+                    }
+                    part_runs
+                };
                 let ranges = if state.is_single_line() {
                     smallvec::smallvec![0..text.len()]
                 } else {
@@ -2911,19 +2979,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let mut fragments = Vec::new();
                     let mut offset = range.start;
                     let mut x = px(0.);
-                    let first =
-                        spans.partition_point(|s| s.range().end <= line_start + range.start);
-                    for span in spans[first..]
+                    let first = metrics.partition_point(|(r, _)| r.end <= line_start + range.start);
+                    for (span, width) in metrics[first..]
                         .iter()
-                        .take_while(|s| s.range().start < line_start + range.end)
+                        .take_while(|(r, _)| r.start < line_start + range.end)
                     {
-                        let local = span.range().start - line_start..span.range().end - line_start;
+                        if span.start < line_start + offset || span.end > line_start + range.end {
+                            continue;
+                        }
+                        let local = span.start - line_start..span.end - line_start;
                         if offset < local.start {
                             let part = offset..local.start;
                             let shaped = window.text_system().shape_line(
                                 text[part.clone()].to_owned().into(),
                                 font_size,
-                                &runs_for_range(runs, run_offset, &part),
+                                &part_runs(&part),
                                 None,
                             );
                             let width = shaped.width;
@@ -2935,7 +3005,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             });
                             x += width;
                         }
-                        let width = cache.widths.get(span.token()).copied().unwrap_or_default();
+                        let width = *width;
                         fragments.push(InlineFragment {
                             range: local.start - range.start..local.end - range.start,
                             x,
@@ -2950,7 +3020,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         let shaped = window.text_system().shape_line(
                             text[part.clone()].to_owned().into(),
                             font_size,
-                            &runs_for_range(runs, run_offset, &part),
+                            &part_runs(&part),
                             None,
                         );
                         let width = shaped.width;
@@ -3135,7 +3205,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
         if state.tokens_visible() {
-            return Self::layout_token_lines(state, last_layout, font_size, runs, window);
+            return Self::layout_inline_lines(
+                &last_layout.visible_buffer_lines,
+                state,
+                last_layout,
+                font_size,
+                runs,
+                window,
+            );
         }
 
         let tab_stop = tab_stop_width(
@@ -3197,6 +3274,44 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
+            // Unlike the editor highlighter, textarea decorations span
+            // source bytes, including any lines with no display height.
+            if !state.is_code_editor() {
+                run_offset = last_layout.visible_line_byte_offsets[vi]
+                    - last_layout.visible_range_offset.start;
+            }
+            if !state.collapsed_ranges.is_empty() {
+                let start = last_layout.visible_line_byte_offsets[vi];
+                let first = state.collapsed_ranges.partition_point(|r| r.end <= start);
+                if state
+                    .collapsed_ranges
+                    .get(first)
+                    .is_some_and(|r| r.start < start + line_text.len())
+                {
+                    lines.extend(Self::layout_inline_lines(
+                        &[buffer_line],
+                        state,
+                        last_layout,
+                        font_size,
+                        runs,
+                        window,
+                    ));
+                    continue;
+                }
+            }
+            let family = state.display_map.line_family(buffer_line);
+            let tab_stop = if let Some(family) = family {
+                let mut font = window.text_style().font();
+                font.family = family.clone();
+                tab_stop_width(
+                    window.text_system(),
+                    &font,
+                    font_size,
+                    state.mode.tab_size().tab_size,
+                )
+            } else {
+                tab_stop
+            };
             let line_item = state
                 .display_map
                 .line(buffer_line)
@@ -3222,7 +3337,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     wrapped_lines.push(InputLine::unshaped(range.len()));
                     continue;
                 }
-                let line_runs = run_index.runs_for_range(run_offset, range);
+                let mut line_runs = run_index.runs_for_range(run_offset, range);
+                if let Some(family) = family {
+                    for run in &mut line_runs {
+                        run.font.family = family.clone();
+                    }
+                }
                 let line_runs = if bg_segments.is_empty() {
                     line_runs
                 } else {
@@ -3654,11 +3774,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             // At least `rows` tall (auto grow: the content's rows, capped at
             // `max_rows`); a taller parent still fills it.
             let rows = state.mode.max_rows().min(state.mode.rows());
+            let height = if state.mode.is_auto_grow() && state.display_map.extra_height() > px(0.) {
+                (state.display_map.display_row_count() * line_height
+                    + state.display_map.extra_height())
+                .clamp(
+                    state.mode.min_rows() * line_height,
+                    state.mode.max_rows() * line_height,
+                )
+            } else {
+                rows * line_height
+            };
             // Round up to a whole device pixel: taffy snaps lengths to the
             // nearest device pixel, which at fractional scales (e.g. 5/3)
             // would make the box shorter than its rows.
-            style.min_size.height =
-                ceil_to_device_pixel(rows * line_height, window.scale_factor()).into();
+            style.min_size.height = ceil_to_device_pixel(height, window.scale_factor()).into();
         } else {
             // For single-line inputs, the minimum height should be the line height
             style.size.height = line_height.into();
@@ -3808,10 +3937,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             bounds.size.height,
             resolved_scroll_y_f64,
         );
-        let spacer_rows = if state.display_map.spacer_row_count() > 0 {
+        let spacer_rows = if state.display_map.spacer_row_count() > 0
+            || state.display_map.extra_height() > px(0.)
+        {
             visible_buffer_lines
                 .iter()
-                .map(|&line| state.display_map.spacer_rows_beside(line))
+                .map(|&line| {
+                    let (above, below) = state.display_map.spacer_rows_beside(line);
+                    let (_, edges) = state.display_map.padding_at(line);
+                    (
+                        above * line_height + edges.top,
+                        below * line_height + edges.bottom,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -3970,7 +4108,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // A text area starts each paragraph at the edge it reads from, the way
         // a native text view's natural alignment does; a field and a code
         // editor keep one alignment for the whole.
-        for line in &mut lines {
+        for (ix, line) in lines.iter_mut().enumerate() {
+            if let Some(&row) = last_layout.visible_buffer_lines.get(ix) {
+                let (_, edges) = state.display_map.padding_at(row);
+                line.insets = (edges.left, edges.right);
+            }
             line.align = if state.is_single_line() || state.is_code_editor() {
                 state.text_align
             } else {
@@ -4061,8 +4203,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let ghost_line_count = ghost_lines.len();
         let ghost_lines_height = ghost_line_count as f32 * line_height;
 
-        let total_wrapped_lines =
-            state.display_map.wrap_row_count() + state.display_map.spacer_row_count();
+        let total_wrapped_lines = state.scroll_rows();
         let empty_bottom_height = empty_bottom_height(
             state.is_code_editor(),
             state.scroll_beyond_last_line,
@@ -4075,6 +4216,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // left a band of empty space the cursor could never reach.
         let scroll_height_f64 = fit_content_height_f64(
             total_wrapped_lines as f64 * f64::from(f32::from(line_height))
+                + f64::from(f32::from(state.display_map.extra_height()))
                 + f64::from(f32::from(empty_bottom_height.max(ghost_lines_height))),
             f64::from(f32::from(bounds.size.height)),
             window.scale_factor(),
