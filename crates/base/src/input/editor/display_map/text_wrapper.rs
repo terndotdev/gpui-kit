@@ -537,7 +537,7 @@ pub(crate) struct TextWrapper {
     /// The lines by split \n
     pub(crate) lines: SumTree<LineItem>,
 
-    inline_metrics: Rc<[(Range<usize>, Pixels)]>,
+    pub(super) inline_metrics: Rc<[(Range<usize>, Pixels)]>,
     /// Exact native widths avoid reshaping the same prefix when a drag crosses wrap thresholds.
     width_measurements: Rc<std::cell::RefCell<WidthMeasurements>>,
     /// Bumped whenever the lines are wrapped again.

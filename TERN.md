@@ -58,6 +58,8 @@ one copy of each.
 - `TextareaState::set_line_layout` gives source line ranges a font family and
   padding, or hides their display rows without editing the text (terndotdev/tern#1190).
   The composer uses it for the body and closing fence of a code block.
+  `TextareaState::set_collapsed_ranges` gives surplus opening markers and
+  whitespace zero width until the caret or a selection enters them.
   Ordinary textareas keep their previous layout.
 
 ## Updating the fork

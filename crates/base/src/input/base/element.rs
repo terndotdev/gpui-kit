@@ -2720,6 +2720,40 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .into_any_element()
     }
 
+    /// Wrap and shape with the same ordered byte ranges. A collapsed
+    /// range occupies no width and has no token element or edit behavior.
+    fn apply_inline_metrics(
+        state: &mut InputBaseState<M>,
+        tokens: Rc<[(Range<usize>, Pixels)]>,
+        cx: &mut gpui::Context<InputBaseState<M>>,
+    ) {
+        let metrics = if state.collapsed_ranges.is_empty() {
+            tokens
+        } else {
+            let mut metrics = tokens.to_vec();
+            metrics.extend(
+                state
+                    .collapsed_ranges
+                    .iter()
+                    .cloned()
+                    .map(|range| (range, px(0.))),
+            );
+            metrics.sort_by_key(|(range, _)| range.start);
+            metrics.into()
+        };
+        if state.display_map.inline_metrics() == metrics.as_ref() {
+            return;
+        }
+        state.display_map.set_inline_metrics(metrics, cx);
+        if state.mode.is_auto_grow() {
+            let rows = state.mode.rows();
+            state.mode.update_auto_grow(&state.display_map);
+            if state.mode.rows() != rows {
+                cx.notify();
+            }
+        }
+    }
+
     fn measure_tokens(
         &self,
         width: Pixels,
@@ -2738,7 +2772,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             state.is_single_line() || !state.soft_wrap,
         );
         if !state.tokens_visible() {
-            if state.token_layout_cache.is_none() {
+            if state.token_layout_cache.is_none()
+                && state.collapsed_ranges.is_empty()
+                && state.display_map.inline_metrics().is_empty()
+            {
                 let mut exit = self.state.update(cx, |state, _| {
                     state.token_bounds.clear();
                     state.reconcile_token_hover()
@@ -2752,7 +2789,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 return Default::default();
             }
             self.state.update(cx, |state, cx| {
-                state.display_map.set_inline_metrics(Rc::from([]), cx)
+                Self::apply_inline_metrics(state, Rc::from([]), cx)
             });
             let mut exit = self.state.update(cx, |state, _| {
                 state.token_bounds.clear();
@@ -2895,19 +2932,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
             let metrics = cache.metrics.clone();
             state.token_layout_cache = Some(cache);
-            state.display_map.set_inline_metrics(metrics, cx);
-            if state.mode.is_auto_grow() {
-                let rows = state.mode.rows();
-                state.mode.update_auto_grow(&state.display_map);
-                if state.mode.rows() != rows {
-                    cx.notify();
-                }
-            }
+            Self::apply_inline_metrics(state, metrics, cx);
         });
         elements
     }
 
-    fn layout_token_lines(
+    fn layout_inline_lines(
+        rows: &[usize],
         state: &InputBaseState<M>,
         last_layout: &LastLayout,
         font_size: Pixels,
@@ -2915,15 +2946,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         window: &mut Window,
     ) -> Vec<LineLayout> {
         use crate::input::display_map::{InlineFragment, InputLine};
-        let spans = state.token_spans();
-        let cache = state
-            .token_layout_cache
-            .as_ref()
-            .expect("tokens measured before shaping");
+        let metrics = state.display_map.inline_metrics();
         let mut run_offset = 0;
-        last_layout
-            .visible_buffer_lines
-            .iter()
+        rows.iter()
             .map(|&row| {
                 let line_start = state.text.line_start_offset(row);
                 let text: String = state.text.slice_line(row).into();
@@ -2954,13 +2979,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let mut fragments = Vec::new();
                     let mut offset = range.start;
                     let mut x = px(0.);
-                    let first =
-                        spans.partition_point(|s| s.range().end <= line_start + range.start);
-                    for span in spans[first..]
+                    let first = metrics.partition_point(|(r, _)| r.end <= line_start + range.start);
+                    for (span, width) in metrics[first..]
                         .iter()
-                        .take_while(|s| s.range().start < line_start + range.end)
+                        .take_while(|(r, _)| r.start < line_start + range.end)
                     {
-                        let local = span.range().start - line_start..span.range().end - line_start;
+                        if span.start < line_start + offset || span.end > line_start + range.end {
+                            continue;
+                        }
+                        let local = span.start - line_start..span.end - line_start;
                         if offset < local.start {
                             let part = offset..local.start;
                             let shaped = window.text_system().shape_line(
@@ -2978,7 +3005,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             });
                             x += width;
                         }
-                        let width = cache.widths.get(span.token()).copied().unwrap_or_default();
+                        let width = *width;
                         fragments.push(InlineFragment {
                             range: local.start - range.start..local.end - range.start,
                             x,
@@ -3178,7 +3205,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
         if state.tokens_visible() {
-            return Self::layout_token_lines(state, last_layout, font_size, runs, window);
+            return Self::layout_inline_lines(
+                &last_layout.visible_buffer_lines,
+                state,
+                last_layout,
+                font_size,
+                runs,
+                window,
+            );
         }
 
         let tab_stop = tab_stop_width(
@@ -3245,6 +3279,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             if !state.is_code_editor() {
                 run_offset = last_layout.visible_line_byte_offsets[vi]
                     - last_layout.visible_range_offset.start;
+            }
+            if !state.collapsed_ranges.is_empty() {
+                let start = last_layout.visible_line_byte_offsets[vi];
+                let first = state.collapsed_ranges.partition_point(|r| r.end <= start);
+                if state
+                    .collapsed_ranges
+                    .get(first)
+                    .is_some_and(|r| r.start < start + line_text.len())
+                {
+                    lines.extend(Self::layout_inline_lines(
+                        &[buffer_line],
+                        state,
+                        last_layout,
+                        font_size,
+                        runs,
+                        window,
+                    ));
+                    continue;
+                }
             }
             let family = state.display_map.line_family(buffer_line);
             let tab_stop = if let Some(family) = family {

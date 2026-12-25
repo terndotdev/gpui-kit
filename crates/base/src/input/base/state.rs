@@ -458,6 +458,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
     pub(super) token_presentation: super::InlineTokenPresentation,
+    /// Presentation only. The underlying bytes remain individually editable.
+    pub(super) collapsed_ranges: Vec<Range<usize>>,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
     /// start offset; used for hover payloads and stale-hover reconciliation.
@@ -1048,6 +1050,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             token_bounds: Default::default(),
             hovered_token: None,
             pending_token_hover_exits: Vec::new(),
+            collapsed_ranges: Vec::new(),
             token_layout_cache: None,
             pressed_token: None,
             selections: Selections::default(),
@@ -3572,6 +3575,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         selection_after: Option<CursorSelection>,
     ) -> bool {
         self.document_revision = self.document_revision.wrapping_add(1);
+        self.collapsed_ranges.clear();
         let token_delta = self.edit_tokens(range, new_text.len());
         if self.undo_manager.is_ignoring() {
             return false;
@@ -13594,6 +13598,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn collapsed_bytes_share_one_caret_position_and_reappear_for_editing(cx: &mut TestAppContext) {
+        let text = "abcXYZ   label\nabc label";
+        let view =
+            InputView::build_textarea(cx, move |state| state.auto_grow(1, 10).default_value(text));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+                state.set_collapsed_ranges(vec![3..8], cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            view.input.update(cx, |state, cx| {
+                let start = state.range_to_bounds(&(3..3)).unwrap();
+                assert_eq!(start, state.range_to_bounds(&(8..8)).unwrap());
+                let cell = state.range_to_bounds(&(9..10)).unwrap();
+                assert_eq!(
+                    cell.left(),
+                    state.range_to_bounds(&(19..20)).unwrap().left()
+                );
+                assert_eq!(
+                    state
+                        .hit_test(point(cell.left() + px(0.1), cell.center().y))
+                        .unwrap()
+                        .area,
+                    InputHitArea::Text { offset: 9 }
+                );
+                assert_eq!(state.previous_boundary(8), 7);
+                let bounds = state.text_bounds().unwrap();
+                assert_eq!(
+                    state.bounds_for_range(9..10, bounds, window, cx).unwrap(),
+                    cell
+                );
+                state.set_selected_range(4..5, cx);
+                state.set_collapsed_ranges(vec![3..8], cx);
+            });
+            window.draw(cx).clear(cx);
+            view.input.read_with(cx, |state, _| {
+                assert!(state.range_to_bounds(&(3..8)).unwrap().size.width > px(0.));
+                assert_eq!(state.value(), text);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn textarea_line_layout_keeps_source_geometry_for_clicks_and_ime(cx: &mut TestAppContext) {
         let text = "plain\ncode\n\nmarker\nafter";
         let view =
@@ -14108,6 +14157,42 @@ impl InputBaseState<crate::input::TextareaMode> {
     /// default plain-text layout needs no adjustment here.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_in_mode(window, cx)
+    }
+
+    /// Collapse disjoint single-line UTF-8 byte ranges to zero width.
+    /// Unlike inline tokens, these ranges never change editing or clipboard
+    /// boundaries. Reapply with the current ranges after edits and selections.
+    pub fn set_collapsed_ranges(&mut self, mut ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        let selection = self.selected_range();
+        let tokens = self.token_spans();
+        ranges.sort_by_key(|range| range.start);
+        let mut end = 0;
+        ranges.retain(|range| {
+            if range.is_empty()
+                || range.start < end
+                || range.end > self.text.len()
+                || !self.text.is_char_boundary(range.start)
+                || !self.text.is_char_boundary(range.end)
+                || (range.start < selection.end && selection.start < range.end)
+                || self.text.offset_to_point(range.start).row
+                    != self.text.offset_to_point(range.end).row
+            {
+                return false;
+            }
+            let first = tokens.partition_point(|span| span.range().end <= range.start);
+            if tokens
+                .get(first)
+                .is_some_and(|span| span.range().start < range.end)
+            {
+                return false;
+            }
+            end = range.end;
+            true
+        });
+        if ranges != self.collapsed_ranges {
+            self.collapsed_ranges = ranges;
+            cx.notify();
+        }
     }
 
     /// Set temporary layout for zero-based source lines, without changing

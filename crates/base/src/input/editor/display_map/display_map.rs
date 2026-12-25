@@ -443,7 +443,10 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
-    /// Update layout parameters (wrap width or font)
+    pub(crate) fn inline_metrics(&self) -> &[(Range<usize>, Pixels)] {
+        &self.wrap_map.wrapper().inline_metrics
+    }
+
     pub(crate) fn set_inline_metrics(
         &mut self,
         metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>,
