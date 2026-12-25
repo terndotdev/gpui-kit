@@ -33,6 +33,10 @@ pub(super) struct FoldMap {
     /// length of the document, and both directions are a binary search.
     hidden: Vec<HiddenRows>,
 
+    // Textarea lines with no display height. Unlike editor folds, they
+    // have no header or placeholder, and source offsets remain editable.
+    concealed: Vec<usize>,
+
     /// How many wrap rows `hidden` hides in total.
     total_hidden: usize,
 
@@ -63,6 +67,7 @@ impl FoldMap {
     pub(super) fn new() -> Self {
         Self {
             hidden: Vec::new(),
+            concealed: Vec::new(),
             total_hidden: 0,
             projected_wrap_row_count: 0,
             candidates: Vec::new(),
@@ -71,6 +76,20 @@ impl FoldMap {
             cached_wrap_row_count: 0,
             version: 0,
         }
+    }
+
+    pub(super) fn has_hidden_lines(&self) -> bool {
+        !self.folded.is_empty() || !self.concealed.is_empty()
+    }
+
+    pub(super) fn set_concealed(&mut self, lines: Vec<usize>) -> bool {
+        if self.concealed == lines {
+            return false;
+        }
+        self.concealed = lines;
+        self.needs_rebuild = true;
+        self.version = self.version.wrapping_add(1);
+        true
     }
 
     /// Update cached wrap_row_count without full rebuild.
@@ -82,7 +101,7 @@ impl FoldMap {
 
     /// Get total number of visible display rows
     pub(super) fn display_row_count(&self) -> usize {
-        if self.folded.is_empty() {
+        if !self.has_hidden_lines() {
             return self.cached_wrap_row_count;
         }
         self.projected_wrap_row_count - self.total_hidden
@@ -98,7 +117,7 @@ impl FoldMap {
     /// Convert wrap_row to display_row
     /// Returns None if the wrap_row is hidden by folding
     pub(super) fn wrap_row_to_display_row(&self, wrap_row: usize) -> Option<usize> {
-        if self.folded.is_empty() {
+        if !self.has_hidden_lines() {
             return if wrap_row < self.cached_wrap_row_count {
                 Some(wrap_row)
             } else {
@@ -123,7 +142,7 @@ impl FoldMap {
 
     /// Convert display_row to wrap_row
     pub(super) fn display_row_to_wrap_row(&self, display_row: usize) -> Option<usize> {
-        if self.folded.is_empty() {
+        if !self.has_hidden_lines() {
             return if display_row < self.cached_wrap_row_count {
                 Some(display_row)
             } else {
@@ -141,7 +160,7 @@ impl FoldMap {
 
     /// Find the nearest visible display_row for a given wrap_row
     pub(super) fn nearest_visible_display_row(&self, wrap_row: usize) -> usize {
-        if self.folded.is_empty() {
+        if !self.has_hidden_lines() {
             return wrap_row.min(self.cached_wrap_row_count.saturating_sub(1));
         }
 
@@ -328,13 +347,16 @@ impl FoldMap {
         let wrap_row_count = wrap_map.wrap_row_count();
 
         // Performance optimization: skip rebuild if nothing changed
-        if !self.needs_rebuild && wrap_row_count == self.cached_wrap_row_count {
+        if self.concealed.is_empty()
+            && !self.needs_rebuild
+            && wrap_row_count == self.cached_wrap_row_count
+        {
             return;
         }
 
         self.cached_wrap_row_count = wrap_row_count;
 
-        if self.folded.is_empty() {
+        if !self.has_hidden_lines() {
             // Fast path: no folds, all wrap rows are visible
             self.set_hidden_rows(wrap_row_count, Vec::new());
             self.needs_rebuild = false;
@@ -342,7 +364,13 @@ impl FoldMap {
         }
 
         // Build set of hidden wrap_row ranges from folded buffer lines
-        let mut hidden_ranges = Vec::new();
+        let mut hidden_ranges: Vec<_> = self
+            .concealed
+            .iter()
+            .copied()
+            .filter(|&line| line < wrap_map.buffer_line_count())
+            .map(|line| wrap_map.buffer_line_to_wrap_row_range(line))
+            .collect();
         for fold in &self.folded {
             // Hide wrap rows from (start_line + 1) to (end_line - 1) (inclusive)
             // Both the first line and last line of the fold remain visible

@@ -293,6 +293,24 @@ impl DisplayMap {
         self.spacer_map = map;
     }
 
+    pub(crate) fn line_family(&self, row: usize) -> Option<&gpui::SharedString> {
+        self.wrap_map.wrapper().line_family(row)
+    }
+
+    pub(crate) fn set_line_layout(
+        &mut self,
+        fonts: Vec<(Range<usize>, gpui::SharedString)>,
+        hidden: Vec<usize>,
+        cx: &mut App,
+    ) -> bool {
+        let rewrapped = self.wrap_map.set_line_fonts(fonts, cx);
+        let hidden_changed = self.fold_map.set_concealed(hidden);
+        if rewrapped || hidden_changed {
+            self.rebuild_fold_projection();
+        }
+        rewrapped || hidden_changed
+    }
+
     /// Set fold candidates (from tree-sitter/LSP)
     pub fn set_fold_candidates(&mut self, candidates: Vec<FoldRange>) {
         self.fold_map.set_candidates(candidates);
@@ -476,7 +494,7 @@ impl DisplayMap {
     /// Rebuild fold projection after wrap_map or fold state changes
     /// Only rebuilds if there are actually folded ranges
     fn rebuild_fold_projection(&mut self) {
-        if !self.fold_map.folded_ranges().is_empty() {
+        if self.fold_map.has_hidden_lines() {
             self.fold_map.rebuild(&self.wrap_map);
         } else {
             // No active folds: identity mapping (wrap_row == display_row).

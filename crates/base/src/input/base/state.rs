@@ -824,6 +824,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         &self.display_map
     }
 
+    pub(super) fn scroll_rows(&self) -> usize {
+        if self.is_code_editor() {
+            self.display_map.wrap_row_count() + self.display_map.spacer_row_count()
+        } else {
+            self.display_map.display_row_count()
+        }
+    }
+
     /// Wrap the text for `font`, `font_size` and `width` before the first
     /// layout, so that [`DisplayMap::wrap_row_count`] is known on the first frame.
     ///
@@ -13586,6 +13594,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn textarea_line_layout_keeps_source_geometry_for_clicks_and_ime(cx: &mut TestAppContext) {
+        let text = "plain\ncode\n\nmarker\nafter";
+        let view =
+            InputView::build_textarea(cx, move |state| state.auto_grow(1, 10).default_value(text));
+        let mut visual = VisualTestContext::from_window(view.window_handle.into(), cx);
+        visual.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_selected_range(6..6, cx);
+                state.set_line_layout(vec![(1..3, "monospace".into())], vec![3], cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+        visual.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                assert_eq!(state.value(), text);
+                let map = state.display_map();
+                assert_eq!(map.wrap_row_count(), 5);
+                assert_eq!(map.display_row_count(), 4);
+                assert_eq!(map.line_family(0), None);
+                assert_eq!(map.line_family(1).unwrap().as_ref(), "monospace");
+                assert_eq!(map.line_family(4), None);
+                assert_eq!(state.mode.rows(), 4);
+                assert_eq!(state.scroll_rows(), 4);
+                assert!(state.row_bounds(3).is_none());
+                assert_eq!(
+                    state.row_bounds(2).unwrap().bottom(),
+                    state.row_bounds(4).unwrap().top()
+                );
+                let bounds = state.text_bounds().unwrap();
+                for offset in [0, 6, 8, 19, 21] {
+                    let cell = state
+                        .bounds_for_range(offset..offset + 1, bounds, window, cx)
+                        .unwrap();
+                    assert_eq!(
+                        state.character_index_for_point(cell.center(), window, cx),
+                        Some(offset)
+                    );
+                    let hit = state
+                        .hit_test(point(cell.left() + px(0.1), cell.center().y))
+                        .unwrap();
+                    assert_eq!(hit.area, InputHitArea::Text { offset });
+                }
+                // Source motion can enter the concealed line in either direction.
+                assert_eq!(state.previous_boundary(19), 18);
+                assert_eq!(state.next_boundary(11), 12);
+                state.set_selected_range(13..13, cx);
+                state.set_line_layout(vec![], vec![3], cx);
+                assert_eq!(state.display_map().display_row_count(), 5);
+                assert!(state.display_map().line_family(1).is_none());
+                state.set_line_layout(vec![], vec![], cx);
+                assert_eq!(state.value(), text);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn character_index_for_point_finds_each_letter_where_it_is_drawn(cx: &mut TestAppContext) {
         // With a gutter and without, on the first line and on the lines after it.
         for line_number in [true, false] {
@@ -14008,6 +14073,38 @@ impl InputBaseState<crate::input::TextareaMode> {
     /// default plain-text layout needs no adjustment here.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_in_mode(window, cx)
+    }
+
+    /// Set temporary layout for zero-based source lines, without changing
+    /// the text or undo history. Font ranges are half-open and disjoint.
+    /// Hidden lines occupy no display rows. Reapply with the current lines
+    /// after edits or selection changes, leaving the selection visible.
+    /// Empty lists restore the default layout.
+    pub fn set_line_layout(
+        &mut self,
+        mut fonts: Vec<(Range<usize>, SharedString)>,
+        mut hidden: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        fonts.sort_by_key(|(rows, _)| rows.start);
+        let mut end = 0;
+        fonts.retain(|(rows, _)| {
+            if rows.is_empty() || rows.start < end {
+                return false;
+            }
+            end = rows.end;
+            true
+        });
+        if !hidden.is_empty() {
+            let selection = self.selected_range();
+            let selected = self.text.offset_to_point(selection.start).row
+                ..=self.text.offset_to_point(selection.end).row;
+            hidden.retain(|&row| row < self.text.lines_len() && !selected.contains(&row));
+        }
+        if self.display_map.set_line_layout(fonts, hidden, cx) {
+            self.mode.update_auto_grow(&self.display_map);
+            cx.notify();
+        }
     }
 
     pub fn set_auto_grow(&mut self, min_rows: usize, max_rows: usize, cx: &mut Context<Self>) {

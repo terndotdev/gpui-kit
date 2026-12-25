@@ -2,7 +2,7 @@
 
 This branch, `tern/v0.11.0-tooltip-hide`, starts from upstream
 `2a6a1ba3cbf6eb2308552fd6808b709c33335801` with one
-upstream commit backported and six changes of tern's own, for
+upstream commit backported and seven changes of tern's own, for
 [tern](https://github.com/terndotdev/tern). tern takes every crate of this
 workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
 one copy of each.
@@ -55,6 +55,11 @@ one copy of each.
     only while the row is hovered, counts as removed, so its tooltip goes when
     a scroll or a key press hides the row under a still pointer.
 
+- `TextareaState::set_line_layout` gives selected source lines a font family
+  or hides their display rows without editing the text (terndotdev/tern#1190).
+  The composer uses it for the body and closing fence of a code block.
+  Ordinary textareas keep their previous layout.
+
 ## Updating the fork
 
 Review upstream monthly and at stable releases. Keep main aligned with
@@ -82,8 +87,8 @@ To roll back, restore both tern manifests from before the pin change
 
 When tern moves to a GPUI Kit release that contains d99c5b2, title bar regions,
 the two search panel changes, shift-click on a link, compact window control
-highlights and tooltips that go when the pointer does, it drops this fork
-for GPUI Kit. Until upstream has the last six, a newer release needs them
+highlights, tooltip dismissal and textarea line layout, it drops this fork
+for GPUI Kit. Until upstream has the last seven, a newer release needs them
 carried over onto it.
 
 The older branches stay as they are, since older tern commits point at them:

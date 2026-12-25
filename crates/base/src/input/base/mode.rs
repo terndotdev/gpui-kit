@@ -243,8 +243,7 @@ impl LayoutMode {
         if !self.is_auto_grow() {
             return;
         }
-        let wrapped_lines = display_map.wrap_row_count();
-        self.set_rows(wrapped_lines);
+        self.set_rows(display_map.display_row_count());
     }
 
     /// At least 1 row be return.

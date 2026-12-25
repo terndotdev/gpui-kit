@@ -1235,8 +1235,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         let line_height_f64 = f64::from(f32::from(line_height));
-        let total_wrapped_lines =
-            state.display_map.wrap_row_count() + state.display_map.spacer_row_count();
+        let total_wrapped_lines = state.scroll_rows();
         let empty_bottom = empty_bottom_height(
             state.is_code_editor(),
             state.scroll_beyond_last_line,
@@ -2896,6 +2895,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .map(|&row| {
                 let line_start = state.text.line_start_offset(row);
                 let text: String = state.text.slice_line(row).into();
+                if !state.is_code_editor() {
+                    run_offset = line_start - last_layout.visible_range_offset.start;
+                }
+                let part_runs = |part: &Range<usize>| {
+                    let mut part_runs = runs_for_range(runs, run_offset, part);
+                    if let Some(family) = state.display_map.line_family(row) {
+                        for run in &mut part_runs {
+                            run.font.family = family.clone();
+                        }
+                    }
+                    part_runs
+                };
                 let ranges = if state.is_single_line() {
                     smallvec::smallvec![0..text.len()]
                 } else {
@@ -2923,7 +2934,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             let shaped = window.text_system().shape_line(
                                 text[part.clone()].to_owned().into(),
                                 font_size,
-                                &runs_for_range(runs, run_offset, &part),
+                                &part_runs(&part),
                                 None,
                             );
                             let width = shaped.width;
@@ -2950,7 +2961,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         let shaped = window.text_system().shape_line(
                             text[part.clone()].to_owned().into(),
                             font_size,
-                            &runs_for_range(runs, run_offset, &part),
+                            &part_runs(&part),
                             None,
                         );
                         let width = shaped.width;
@@ -3197,6 +3208,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
+            // Unlike the editor highlighter, textarea decorations span
+            // source bytes, including any lines with no display height.
+            if !state.is_code_editor() {
+                run_offset = last_layout.visible_line_byte_offsets[vi]
+                    - last_layout.visible_range_offset.start;
+            }
+            let family = state.display_map.line_family(buffer_line);
+            let tab_stop = if let Some(family) = family {
+                let mut font = window.text_style().font();
+                font.family = family.clone();
+                tab_stop_width(
+                    window.text_system(),
+                    &font,
+                    font_size,
+                    state.mode.tab_size().tab_size,
+                )
+            } else {
+                tab_stop
+            };
             let line_item = state
                 .display_map
                 .line(buffer_line)
@@ -3222,7 +3252,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     wrapped_lines.push(InputLine::unshaped(range.len()));
                     continue;
                 }
-                let line_runs = run_index.runs_for_range(run_offset, range);
+                let mut line_runs = run_index.runs_for_range(run_offset, range);
+                if let Some(family) = family {
+                    for run in &mut line_runs {
+                        run.font.family = family.clone();
+                    }
+                }
                 let line_runs = if bg_segments.is_empty() {
                     line_runs
                 } else {
@@ -4061,8 +4096,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let ghost_line_count = ghost_lines.len();
         let ghost_lines_height = ghost_line_count as f32 * line_height;
 
-        let total_wrapped_lines =
-            state.display_map.wrap_row_count() + state.display_map.spacer_row_count();
+        let total_wrapped_lines = state.scroll_rows();
         let empty_bottom_height = empty_bottom_height(
             state.is_code_editor(),
             state.scroll_beyond_last_line,
