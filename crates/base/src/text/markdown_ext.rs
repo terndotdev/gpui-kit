@@ -250,6 +250,7 @@ pub struct MarkdownExtensions {
     enable_mdx: bool,
     enable_frontmatter: bool,
     disable_raw_html: bool,
+    enable_image_lines: bool,
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
@@ -299,6 +300,29 @@ impl MarkdownExtensions {
     /// `<https://example.com>` are not HTML and still render as links.
     pub fn raw_html(mut self, enabled: bool) -> Self {
         self.disable_raw_html = !enabled;
+        self.bump_revision();
+        self
+    }
+
+    /// Set whether an image keeps the line it is written on (off by default).
+    ///
+    /// A single line ending in a paragraph renders as a space, so an image
+    /// written on the line after its label shows beside the label, pushed
+    /// right by its width. When `true`, two kinds of images in a paragraph
+    /// start a line of their own, as after a hard break:
+    ///
+    /// - An image alone on its line of the source. The text after it starts
+    ///   the next line.
+    /// - The images that end the paragraph after its text, even when they are
+    ///   written on the text's line, as a caption followed by its screenshots.
+    ///
+    /// Other line endings still render as spaces. An image in the middle of a
+    /// sentence stays in its line, and so does one inside emphasis. An image
+    /// that is all a link holds counts as an image; a raw HTML `<img>` does
+    /// not. Headings and table cells show their images in the line of text.
+    /// Block parsers get the paragraph as it is written.
+    pub fn image_lines(mut self, enabled: bool) -> Self {
+        self.enable_image_lines = enabled;
         self.bump_revision();
         self
     }
@@ -427,6 +451,7 @@ impl MarkdownExtensions {
             && self.enable_mdx == other.enable_mdx
             && self.enable_frontmatter == other.enable_frontmatter
             && self.disable_raw_html == other.disable_raw_html
+            && self.enable_image_lines == other.enable_image_lines
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()
@@ -490,6 +515,10 @@ impl MarkdownExtensions {
             options.constructs.mdx_jsx_text = true;
         }
         options
+    }
+
+    pub(crate) fn has_image_lines(&self) -> bool {
+        self.enable_image_lines
     }
 
     pub(crate) fn has_block_surfaces(&self) -> bool {

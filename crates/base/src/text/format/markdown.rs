@@ -7,6 +7,7 @@ use markdown::{
     unist::Point,
 };
 
+use super::image_lines::break_image_lines;
 use crate::text::{
     document::ParsedDocument,
     markdown_ext::MarkdownParseContext,
@@ -201,10 +202,7 @@ fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
     let mut groups = Vec::with_capacity(children.len());
     let mut ix = 0;
     while ix < children.len() {
-        if let Some((false, name, attrs)) = inline_html_tag(&children[ix])
-            && let Some(mark) = inline_html_mark(&name, attrs)
-            && let Some(close) = matching_close_tag(children, ix, &name)
-        {
+        if let Some((mark, close)) = marked_run(children, ix) {
             groups.push(InlineGroup::Marked(mark, &children[ix + 1..close]));
             ix = close + 1;
             continue;
@@ -213,6 +211,18 @@ fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
         ix += 1;
     }
     groups
+}
+
+/// The mark of the formatting tag that opens at `open`, and where its closing
+/// tag is.
+pub(super) fn marked_run(children: &[Node], open: usize) -> Option<(TextMark, usize)> {
+    let (closing, name, attrs) = inline_html_tag(&children[open])?;
+    if closing {
+        return None;
+    }
+    let mark = inline_html_mark(&name, attrs)?;
+    let close = matching_close_tag(children, open, &name)?;
+    Some((mark, close))
 }
 
 fn inline_html_tag(node: &Node) -> Option<(bool, String, &str)> {
@@ -307,6 +317,24 @@ fn matching_close_tag(children: &[Node], open: usize, name: &str) -> Option<usiz
         }
     }
     None
+}
+
+/// Parses the children of a Markdown paragraph, whose images keep their lines
+/// when [`MarkdownExtensions::image_lines`] is on.
+///
+/// [`MarkdownExtensions::image_lines`]: crate::text::MarkdownExtensions::image_lines
+fn parse_paragraph_children(
+    source: &str,
+    paragraph: &mut Paragraph,
+    children: &[Node],
+    cx: &mut NodeContext,
+) -> String {
+    if cx.markdown_extensions.has_image_lines() {
+        let children = break_image_lines(source, children);
+        parse_inline_children(source, paragraph, &children, cx)
+    } else {
+        parse_inline_children(source, paragraph, children, cx)
+    }
 }
 
 fn parse_inline_children(
@@ -1007,7 +1035,12 @@ fn parse_paragraph(
 
     match node {
         Node::Paragraph(val) => {
-            text.push_str(&parse_inline_children(source, paragraph, &val.children, cx));
+            text.push_str(&parse_paragraph_children(
+                source,
+                paragraph,
+                &val.children,
+                cx,
+            ));
         }
         Node::Text(val) => {
             // A CommonMark *soft* break lives inside this value as a plain
@@ -1116,7 +1149,8 @@ fn parse_paragraph(
             // Hard line break (trailing two spaces / backslash). Mirror the
             // inline-HTML <br> path: emit a newline inline node so the break
             // renders instead of silently concatenating adjacent lines. It
-            // stands for all of its source.
+            // stands for all of its source, which is empty for the break of
+            // an image that follows its caption with no space.
             text.push('\n');
             let segments = span.map(|span| SourceSegment {
                 rendered: 0..1,
@@ -1399,7 +1433,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
         Node::Root(_) => unreachable!("node::Root should be handled separately"),
         Node::Paragraph(val) => {
             let mut paragraph = Paragraph::default();
-            parse_inline_children(source, &mut paragraph, &val.children, cx);
+            parse_paragraph_children(source, &mut paragraph, &val.children, cx);
             paragraph.span = new_span(val.position, cx);
             BlockNode::Paragraph(paragraph)
         }

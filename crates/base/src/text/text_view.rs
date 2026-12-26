@@ -670,6 +670,15 @@ impl TextView {
         self
     }
 
+    /// Set whether an image keeps the line it is written on, instead of
+    /// showing beside the text of the line before it (the default). See
+    /// [`MarkdownExtensions::image_lines`].
+    pub fn markdown_image_lines(mut self, enabled: bool) -> Self {
+        let extensions = Arc::make_mut(&mut self.markdown_extensions);
+        *extensions = extensions.clone().image_lines(enabled);
+        self
+    }
+
     /// Register a custom block-level Markdown parser.
     ///
     /// The parser runs during Markdown AST conversion and must be independent
