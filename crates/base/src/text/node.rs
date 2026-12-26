@@ -17,6 +17,7 @@ use markdown::mdast;
 
 use crate::{
     GlobalState, ScrollableMask, Scrollbar, StyledExt, h_flex,
+    input::Selection,
     scrollable_mask::horizontal_scroll_area,
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
@@ -1288,9 +1289,10 @@ struct RunSelection {
 
 /// Emit the selected part of one rendered run, preceded by the images the
 /// selection has run into. `run` holds the run's children with their offset
-/// into the run's concatenated text.
+/// into the run's concatenated text, and `selection` is what is selected of it.
 fn emit_run(
     state: &Arc<Mutex<InlineState>>,
+    selection: Option<Selection>,
     run: &[(usize, &InlineNode)],
     pending_images: &mut Vec<String>,
     out: &mut MarkdownSource,
@@ -1299,7 +1301,7 @@ fn emit_run(
     let Ok(state) = state.lock() else {
         return selected;
     };
-    let Some(selection) = &state.selection else {
+    let Some(selection) = selection else {
         return selected;
     };
     if selection.start >= selection.end {
@@ -1588,6 +1590,11 @@ impl InlineNode {
         self
     }
 
+    /// Whether this is a custom node the selection covers.
+    fn is_selected_custom(&self) -> bool {
+        self.custom.is_some() && self.custom_selection.lock().is_ok_and(|selected| *selected)
+    }
+
     fn selected_source_range(&self, selection: Range<usize>) -> Option<Range<usize>> {
         source_range_for_segments(&self.source_segments, selection)
     }
@@ -1844,28 +1851,111 @@ impl Paragraph {
 
     pub(super) fn selected_text(&self) -> String {
         let mut text = String::new();
+        let selections = self.run_selections();
 
-        for c in self.children.iter() {
+        for (c, selection) in self.children.iter().zip(&selections) {
             let Ok(state) = c.state.lock() else {
                 continue;
             };
-            if let Some(selection) = &state.selection {
+            if let Some(selection) = selection {
                 text.push_str(&state.text[selection.start..selection.end]);
             }
-            if let Some(custom) = &c.custom
-                && c.custom_selection.lock().is_ok_and(|selected| *selected)
+            if c.is_selected_custom()
+                && let Some(custom) = &c.custom
             {
                 text.push_str(custom.as_text());
             }
         }
 
         if let Ok(state) = self.state.lock()
-            && let Some(selection) = &state.selection
+            && let Some(Some(selection)) = selections.last()
         {
             text.push_str(&state.text[selection.start..selection.end]);
         }
 
         text
+    }
+
+    /// The selection of each run of text, at the child whose state holds the
+    /// run, and of the last run, which `self.state` holds, at the end.
+    ///
+    /// A selection is projected onto the lines a run draws, and a line break
+    /// next to an image or an inline object is on none of them. A selection is
+    /// continuous, so one that reaches such a break and goes on after it takes
+    /// it in, as it does a break between two words. An image has no selection
+    /// of its own to go on into, and counts as selected when what is on its
+    /// other side is, or when nothing is there.
+    fn run_selections(&self) -> Vec<Option<Selection>> {
+        let states = self.children.iter().map(|child| &child.state);
+        let mut selections: Vec<Option<Selection>> = states
+            .chain([&self.state])
+            .map(|state| state.lock().ok().and_then(|state| state.selection))
+            .map(|selection| selection.filter(|selection| selection.start < selection.end))
+            .collect();
+
+        let is_object = |child: &InlineNode| child.custom.is_some() || child.image.is_some();
+        let selected = selections.iter().any(Option::is_some)
+            || self.children.iter().any(InlineNode::is_selected_custom);
+        if !selected || !self.children.iter().any(is_object) {
+            return selections;
+        }
+
+        let mut runs = Vec::new();
+        let mut text = String::new();
+        for (ix, child) in self.children.iter().enumerate() {
+            if is_object(child) {
+                runs.push((ix, std::mem::take(&mut text)));
+            } else {
+                text.push_str(&child.text);
+            }
+        }
+        runs.push((self.children.len(), text));
+
+        // Whether the selection reaches the end of what was passed so far,
+        // `None` at the edge of the paragraph.
+        let is_breaks =
+            |text: Option<&str>| text.is_some_and(|text| text.bytes().all(|byte| byte == b'\n'));
+        let pass_object = |ix: usize, reaches: Option<bool>| match self.children.get(ix) {
+            Some(child) if child.custom.is_some() => Some(child.is_selected_custom()),
+            Some(_) => reaches.or(Some(true)),
+            None => reaches,
+        };
+        let pass_run = |text: &str, rest: Option<Option<&str>>, reaches: Option<bool>| match rest {
+            Some(rest) => Some(is_breaks(rest)),
+            None if is_breaks(Some(text)) => reaches,
+            None => Some(false),
+        };
+
+        let mut entered = Vec::with_capacity(runs.len());
+        let mut reaches = None;
+        for (ix, text) in &runs {
+            entered.push(reaches == Some(true));
+            let rest = selections[*ix].map(|selection| text.get(selection.end..));
+            reaches = pass_object(*ix, pass_run(text, rest, reaches));
+        }
+
+        let mut reaches = None;
+        for ((ix, text), entered) in runs.iter().zip(entered).rev() {
+            reaches = pass_object(*ix, reaches);
+            let left = reaches == Some(true);
+            let rest = selections[*ix].map(|selection| text.get(..selection.start));
+            reaches = pass_run(text, rest, reaches);
+            match &mut selections[*ix] {
+                Some(selection) => {
+                    if entered && is_breaks(text.get(..selection.start)) {
+                        selection.start = 0;
+                    }
+                    if left && is_breaks(text.get(selection.end..)) {
+                        selection.end = text.len();
+                    }
+                }
+                none if entered && left && !text.is_empty() && is_breaks(Some(text)) => {
+                    *none = Some(Selection::new(0, text.len()));
+                }
+                None => {}
+            }
+        }
+        selections
     }
 
     /// Map the current rendered selection to its exact Markdown source range.
@@ -1876,13 +1966,15 @@ impl Paragraph {
         let mut pending_images: Vec<Option<Span>> = Vec::new();
         let mut enters_image = true;
 
+        let selections = self.run_selections();
         let include_run = |state: &Arc<Mutex<InlineState>>,
+                           selection: Option<Selection>,
                            run: &[(usize, &InlineNode)]|
          -> (SourceRangeSelection, RunSelection) {
             let Ok(state) = state.lock() else {
                 return (SourceRangeSelection::Unmapped, RunSelection::default());
             };
-            let Some(selection) = state.selection else {
+            let Some(selection) = selection else {
                 return (SourceRangeSelection::Unselected, RunSelection::default());
             };
             if selection.start >= selection.end {
@@ -1929,9 +2021,9 @@ impl Paragraph {
             }
         };
 
-        for child in &self.children {
+        for (child, selection) in self.children.iter().zip(&selections) {
             if child.custom.is_some() {
-                let (run_range, run_selection) = include_run(&child.state, &run);
+                let (run_range, run_selection) = include_run(&child.state, *selection, &run);
                 if run_selection.emitted && run_selection.at_start {
                     merge_images(&mut selected, &mut pending_images);
                 }
@@ -1965,7 +2057,7 @@ impl Paragraph {
             }
             if let Some(image) = &child.image {
                 let run_before = !run.is_empty();
-                let (run_range, run_selection) = include_run(&child.state, &run);
+                let (run_range, run_selection) = include_run(&child.state, *selection, &run);
                 if run_selection.emitted && run_selection.at_start {
                     merge_images(&mut selected, &mut pending_images);
                 }
@@ -1986,7 +2078,8 @@ impl Paragraph {
             offset += child.text.len();
         }
 
-        let (trailing_range, trailing) = include_run(&self.state, &run);
+        let last = selections.last().copied().flatten();
+        let (trailing_range, trailing) = include_run(&self.state, last, &run);
         if trailing.emitted && trailing.at_start {
             merge_images(&mut selected, &mut pending_images);
         }
@@ -2036,10 +2129,17 @@ impl Paragraph {
         let mut run: Vec<(usize, &InlineNode)> = Vec::new();
         let mut offset = 0;
         let mut enters_image = true;
+        let selections = self.run_selections();
 
-        for child in self.children.iter() {
+        for (child, selection) in self.children.iter().zip(&selections) {
             if child.custom.is_some() {
-                let selected = emit_run(&child.state, &run, &mut pending_images, &mut source);
+                let selected = emit_run(
+                    &child.state,
+                    *selection,
+                    &run,
+                    &mut pending_images,
+                    &mut source,
+                );
                 let object_selected = child
                     .custom_selection
                     .lock()
@@ -2064,7 +2164,13 @@ impl Paragraph {
 
             // The run before an image is stored in that image's own state.
             let run_before = !run.is_empty();
-            let selected = emit_run(&child.state, &run, &mut pending_images, &mut source);
+            let selected = emit_run(
+                &child.state,
+                *selection,
+                &run,
+                &mut pending_images,
+                &mut source,
+            );
             if run_before {
                 enters_image = selected.emitted && selected.at_end;
             }
@@ -2078,7 +2184,8 @@ impl Paragraph {
             offset = 0;
         }
 
-        let trailing = emit_run(&self.state, &run, &mut pending_images, &mut source);
+        let last = selections.last().copied().flatten();
+        let trailing = emit_run(&self.state, last, &run, &mut pending_images, &mut source);
         // Trailing images have no run after them to flush them.
         if !trailing.emitted && enters_image && !source.is_empty() {
             source.push_images(&pending_images);
@@ -6376,6 +6483,59 @@ mod tests {
         set_paragraph_selection(&paragraph, 0..11);
         assert_eq!(paragraph.selected_source(), "plain words");
         assert_eq!(paragraph.selected_text(), "plain words");
+    }
+
+    /// Selects parts of the runs of text around the images of a paragraph, as
+    /// a drag over the lines they draw does: a line break beside an image is
+    /// on none of them, so no range here holds one.
+    #[test]
+    fn a_selection_takes_in_the_line_breaks_beside_images() {
+        let image = |url: &str| {
+            InlineNode::image(ImageNode {
+                url: url.to_string().into(),
+                ..Default::default()
+            })
+        };
+        let line_break = || InlineNode::new("\n");
+        // "ab", an image, a line break, an image, "cd", each on its line.
+        let copy = |runs: [Option<Range<usize>>; 3]| {
+            let paragraph = paragraph_with_children(vec![
+                InlineNode::new("ab"),
+                line_break(),
+                image("1"),
+                line_break(),
+                image("2"),
+                line_break(),
+                InlineNode::new("cd"),
+            ]);
+            let states = [
+                &paragraph.children[2].state,
+                &paragraph.children[4].state,
+                &paragraph.state,
+            ];
+            for ((state, text), selection) in
+                states.into_iter().zip(["ab\n", "\n", "\ncd"]).zip(runs)
+            {
+                let mut state = state.lock().unwrap();
+                state.set_text(text.into());
+                state.selection = selection.map(Into::into);
+            }
+            (paragraph.selected_text(), paragraph.selected_source())
+        };
+        let copied = |text: &str, source: &str| (text.to_string(), source.to_string());
+
+        assert_eq!(
+            copy([Some(0..2), None, Some(1..3)]),
+            copied("ab\n\n\ncd", "ab\n![](1)\n![](2)\ncd")
+        );
+        assert_eq!(
+            copy([Some(1..2), None, Some(1..2)]),
+            copied("b\n\n\nc", "b\n![](1)\n![](2)\nc")
+        );
+        // A selection that stays within a run takes in nothing beside it.
+        assert_eq!(copy([Some(0..1), None, None]), copied("a", "a"));
+        assert_eq!(copy([None, None, Some(2..3)]), copied("d", "d"));
+        assert_eq!(copy([None, None, None]), copied("", ""));
     }
 
     /// Copy `blocks` the way a view in [`SelectionFormat::SourceAcrossStyles`]

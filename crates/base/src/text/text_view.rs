@@ -1538,6 +1538,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_drag_takes_in_the_line_breaks_beside_formulas(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        // Two trailing spaces and a backslash break the line.
+        let source = "before  \n$x$\\\n$y$  \nafter";
+        let (root, cx) = cx.add_window_view(|_, cx| InlinePluginTestRoot {
+            text_view: cx.new(|cx| TextViewState::markdown(source, cx)),
+            width: px(420.),
+            font_size: px(16.),
+            source_format: false,
+            prepared_size: Some(Arc::new(AtomicUsize::new(32))),
+        });
+        let cx: &mut VisualTestContext = cx;
+        for (source_format, shown) in [
+            (false, ["before", "x²", "y²", "after"]),
+            (true, ["before", "$x$", "$y$", "after"]),
+        ] {
+            root.update(cx, |root, cx| {
+                root.source_format = source_format;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let lines = root.read_with(cx, |root, cx| {
+                root.text_view.read(cx).selection_adapter.text_bounds()
+            });
+            assert_eq!(lines.len(), 4);
+            // From the start of a line to the end of the same or a later one,
+            // which takes in the breaks between them and none after them.
+            for first in 0..lines.len() {
+                for last in first..lines.len() {
+                    let start = point(lines[first].left() + px(0.1), lines[first].center().y);
+                    let end = point(lines[last].right() - px(0.1), lines[last].center().y);
+                    for (start, end) in [(start, end), (end, start)] {
+                        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+                        cx.update(|window, cx| window.draw(cx).clear(cx));
+                        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+                        cx.update(|window, cx| window.draw(cx).clear(cx));
+                        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+                        cx.update(|window, cx| window.draw(cx).clear(cx));
+                        let selected =
+                            root.read_with(cx, |root, cx| root.text_view.read(cx).selected_text());
+                        let expected = shown[first..=last].join("\n");
+                        assert_eq!(selected.trim_end_matches('\n'), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn inline_resource_size_update_reflows_without_changing_selection(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let prepared_size = Arc::new(AtomicUsize::new(16));

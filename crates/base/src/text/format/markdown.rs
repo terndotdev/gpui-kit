@@ -1115,9 +1115,15 @@ fn parse_paragraph(
         Node::Break(_) => {
             // Hard line break (trailing two spaces / backslash). Mirror the
             // inline-HTML <br> path: emit a newline inline node so the break
-            // renders instead of silently concatenating adjacent lines.
+            // renders instead of silently concatenating adjacent lines. It
+            // stands for all of its source.
             text.push('\n');
-            paragraph.push(mapped_inline(source, "\n", node, cx));
+            let segments = span.map(|span| SourceSegment {
+                rendered: 0..1,
+                source: span.start..span.end,
+                linear: span.end - span.start == 1,
+            });
+            paragraph.push(InlineNode::new("\n").source_segments(segments.into_iter().collect()));
         }
         Node::InlineMath(raw) => {
             // Math parsing is on by default, so ordinary prose that merely
