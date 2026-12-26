@@ -1,8 +1,8 @@
 # tern's GPUI Kit
 
-This branch, `tern/v0.11.0-textarea-layout`, starts from upstream
+This branch, `tern/v0.11.0-image-lines`, starts from upstream
 `2a6a1ba3cbf6eb2308552fd6808b709c33335801` with one
-upstream commit backported and seven changes of tern's own, for
+upstream commit backported and nine changes of tern's own, for
 [tern](https://github.com/terndotdev/tern). tern takes every crate of this
 workspace from it through `[patch.crates-io]` in its `Cargo.toml`, so there is
 one copy of each.
@@ -60,6 +60,17 @@ one copy of each.
   `TextareaState::set_collapsed_ranges` gives surplus opening markers and
   whitespace zero width until the caret or a selection enters them.
   Ordinary textareas keep their previous layout.
+- Copied text that keeps the line breaks beside images and inline objects in a
+  paragraph, which is not upstream (terndotdev/tern#1546). A drag over such a
+  break used to join the lines on its two sides, a hard break's included.
+- Images that keep the line they are written on in Markdown, which is not
+  upstream (terndotdev/tern#1546). `TextView::markdown_image_lines(true)`, or
+  `MarkdownExtensions::image_lines(true)`, puts a hard break where a soft one
+  sets an image alone on its line off from the text beside it, and before the
+  images that end a paragraph after its text. tern turns it on for the
+  conversation's answers and plans, which T3 Code breaks the same way. The
+  rules are in `crates/base/src/text/format/image_lines.rs`. Off, as it is by
+  default, Markdown parses as it does in v0.11.0.
 
 ## Updating the fork
 
@@ -82,17 +93,21 @@ tests alongside the composition tests. Record results before promotion.
 
 To roll back the textarea change, restore the previous composer code, both
 tern manifests and the lockfile from before the pin change
-(kit `77de69f2e8003c4013df73f3e4f215ea2b953c60`).
+(kit `77de69f2e8003c4013df73f3e4f215ea2b953c60`). To roll back the image lines
+alone, drop tern's calls to `markdown_image_lines` and pin
+`6703950eb1a4f304533208a70a2cd4ae73f135cd`.
 
 ## When it goes away
 
 When tern moves to a GPUI Kit release that contains d99c5b2, title bar regions,
 the two search panel changes, shift-click on a link, compact window control
-highlights, tooltip dismissal and textarea line layout, it drops this fork
-for GPUI Kit. Until upstream has the last seven, a newer release needs them
-carried over onto it.
+highlights, tooltip dismissal, textarea line layout, copied line breaks beside
+images and image lines, it drops this fork for GPUI Kit. Until upstream has the
+last nine, a newer release needs them carried over onto it.
 
 The older branches stay as they are, since older tern commits point at them:
+`tern/v0.11.0-textarea-layout` lacks the image lines and the copied line breaks
+beside images,
 `tern/v0.11.0-tooltip-hide` lacks the textarea layout methods,
 `tern/v0.11.0-sync-2a6a1ba3` lacks the tooltips that go when the pointer does,
 `tern/v0.11.0-shift-link` lacks compact window control highlights,
